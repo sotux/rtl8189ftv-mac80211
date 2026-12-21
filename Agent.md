@@ -14,7 +14,7 @@
 
 **只允许修改本仓库。** 除非用户明确要求，不要修改 `rtl8189ES_linux` 或 `openwrt` 中的任何文件。
 
-当前状态：M0、M1、M2 已完成。仓库已包含 Out-of-Tree 构建骨架、SDIO 寄存器读写、上电/下电序列与固件下载；上电后实板读得 `REG_SYS_CFG=0x10441523`（`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R`），`rtl8188fufw.bin` 下载成功且 `MCUFWDL` 显示 `WINTINI_RDY` 就绪，并通过 5 次实板 `insmod` / `rmmod` 验证。下一步为 M3；后续按本文第 5 节顺序推进。
+当前状态：M0、M1、M2、M3 已完成。仓库已包含 Out-of-Tree 构建骨架、SDIO 寄存器读写、上电/下电序列、固件下载、eFuse 解析、MAC/BB/RF 初始化、LLT/队列初始化与 `mac80211` 注册；上电后实板读得 `REG_SYS_CFG=0x10441523`（`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R`），`iw phy` 显示 2.4 GHz 1–14 信道与 HT20 MCS 0–7，monitor 接口信道 1/11/6 切换读回正确，并通过 5 次实板 `insmod` / `rmmod` 验证。下一步为 M4（RX 路径与扫描）；后续按本文第 5 节顺序推进。
 
 ---
 
@@ -46,6 +46,7 @@
 - SDIO ID：`0x024c:0xF179`，厂商驱动 `driver_data = RTL8188F`。
 - 实板芯片识别（必须在上电后读取）：`REG_SYS_CFG=0x10441523`，`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R`。未上电时读取可能得到误导值（如 `0x4415xxxx`/`cut=A` 或 `0`）。
 - 固件：上游 `rtlwifi/rtl8188fufw.bin`（payload 20988 字节，ver `0x0004`）已在实板验证可下载；下载后 `MCUFWDL=0x070505c6`，`WINTINI_RDY` 置位。板上需手动放置到 `/lib/firmware/rtlwifi/`（OpenWrt 未启用固件包）。
+- 本板 eFuse：物理内容仅 18 字节（两个 section，logical map 0x000–0x00f，`rtl_id=0x8129`），`0x11A` MAC 地址为 `0xff`，channel plan/tx power/crystal 字段为空；驱动按规则警告并回退随机 MAC，TX 功率使用默认值（CCK `0x22`、HT40 `0x27`），crystal cap 默认 `0x20`。
 - 供电 `reg_vcc3v3` 固定 3.3V，DTS 中没有独立的 WiFi reset/power GPIO。
 - 芯片为 802.11n 1T1R 2.4 GHz，与 RTL8188FU 同代基带，差别主要是 SDIO 接口。
 
@@ -210,10 +211,11 @@ rtl8189ftv-mac80211/
 3. **M2 上电与固件下载**
    - 实现上电序列；请求固件；完成下载、校验和、`WINTINI_RDY` 轮询。
    - 失败时打印明确阶段与寄存器值，不能整体超时无提示。
-4. **M3 eFuse + MAC/BB/RF + 信道**
+4. **M3 eFuse + MAC/BB/RF + 信道（已完成）**
    - 解析 MAC 地址与 RF 类型，注册 `ieee80211_hw` 并设置 2.4 GHz 频段。
    - 移植初始化表、信道切换、功率设置、校准。
-   - `iw phy` 能看到正确的频段/信道能力。
+   - LLT 与 SDIO 队列初始化。
+   - `iw phy` 能看到正确的频段/信道能力；monitor 接口信道切换读回正确。
 5. **M4 RX 路径**
    - 中断 -> 线程/工作队列 -> 读取 RX FIFO -> 解析 RX status -> `ieee80211_rx_irqsafe()`。
    - 先用监听/扫描验证管理帧接收。
@@ -322,7 +324,7 @@ iw dev wlan0 scan | head -50
 
 - **M1**：寄存器读回值与预期一致；重点看 `dmesg` 与 `/sys/bus/sdio/devices`。
 - **M2**：`dmesg` 打印固件版本、下载成功、`WINTINI_RDY`。
-- **M3**：`iw phy` 展示 2.4 GHz 信道与 HT 能力；MAC 地址正确。
+- **M3**：`iw phy` 展示 2.4 GHz 信道与 HT 能力；本板 eFuse 无 MAC 时打印警告并回退随机地址；可添加 monitor 接口切换 1/11/6 并检查 `RF_MODE_AG` 读回值。
 - **M4**：`iw dev wlan0 scan` 能列出周边 AP。
 - **M5**：`wpa_supplicant` 关联成功，`udhcpc` 获取 IP，`ping` 网关，`iperf3` 打流。
 - **M6**：`hostapd` 启动，客户端关联并获取 IP。

@@ -2,7 +2,7 @@
 
 本文档规划 RTL8189FTV（RTL8188F SDIO）原生 `mac80211` 驱动的实现路线。背景、硬件参数、构建环境和硬性约束见 [README.md](../README.md) 与 [Agent.md](../Agent.md)。
 
-当前状态：**M0、M1、M2 已完成并验证**（构建骨架、SDIO 寄存器读写/芯片识别、上电序列与固件下载）——当前进入 M3。
+当前状态：**M0、M1、M2、M3 已完成并验证**（构建骨架、SDIO 寄存器读写/芯片识别、上电序列与固件下载、eFuse 与 MAC/BB/RF/信道初始化及 mac80211 注册）——下一步进入 M4。
 
 ---
 
@@ -161,7 +161,7 @@
 
 ---
 
-### M3：eFuse、MAC/BB/RF 初始化与信道/功率
+### M3：eFuse、MAC/BB/RF 初始化与信道/功率（已完成）
 
 **目标**：完成芯片初始化，读出有效 MAC 地址与 RF 配置，注册 `ieee80211_hw` 并通过 `iw phy` 展示正确的 2.4 GHz 能力。
 
@@ -201,11 +201,21 @@
 - 切换信道 1/6/11 时寄存器写入与读回值符合预期。
 - `rmmod` 后无资源遗留。
 
+**实现与验证记录**
+
+- 实现 `platform/rtl8189ftv_efuse.c`：SMIC `EFUSE_TEST[11]` 处理、`EFUSE_ACCESS=0x69` 解锁、物理字节读取、两级 header 解析到 512 字节 logical map；解析 `0x11A` MAC、`0x10` TX 功率、`0xB8` channel plan、`0xB9` crystal cap，无效 MAC 使用 `eth_random_addr()`。
+- 实板 eFuse 实际内容：物理 18 字节（section 0/1，`rtl_id=0x8129`），`0x11A` 为 `0xff`，驱动输出警告并回退随机 MAC；TX 功率采用默认值（CCK `0x22`、HT40 `0x27`，diff `-1`），crystal cap 默认 `0x20`，channel plan `0xff`。后续若需要稳定 MAC，应通过模块参数/平台数据/OpenWrt 配置注入，不要硬编码。
+- 实现 `platform/rtl8189ftv_mac.c`：移植 `rtl8xxxu` 的 `rtl8188f_mac_init_table`（101 项）、`rtl8189ftv_mac_init_queues()`（SDIO 三队列 page 分配、TX/RX 边界、`REG_TRXDMA_CTRL` 优先级、`PBP=0x11`、`RX_DRVINFO_SZ=4`、自动 LLT 轮询）。实板 LLT 初始化成功。
+- 实现 `platform/rtl8189ftv_phy.c`：移植 `rtl8xxxu` 的 PHY/AGC/RadioA 表（cut B 选择 `cut_b_radioa_init_table`）、RF 3-wire 读写、crystal cap、LC 校准、TX 功率、spur calibration、20/40 MHz 信道配置；cut B 初始化成功。
+- 实现 `wifi/mac80211/rtl8189ftv_ops.c`：注册 2.4 GHz 14 信道、HT20 SGI、1T1R MCS 0–7、可用天线 1T1R、STA/managed 模式，配置 `start` / `stop` / `config` / `add_interface` / `remove_interface` / `configure_filter` / `tx`（M3 仅占位，TX 在 M5 实现）及 mac80211 emulated chanctx 回调。注意 backports 6.18 的 `ieee80211_alloc_hw_nm()` 强制要求 `tx/start/stop/config/add_interface/remove_interface/configure_filter/wake_tx_queue`，且无自有 chanctx 实现时必须显式使用 `ieee80211_emulate_*_chanctx`。
+- 实板验证：`iw phy` 显示 2.4 GHz 1–14 信道、HT20 SGI、MCS 0–7、`Available Antennas: TX 0x1 RX 0x1`；默认信道 6 配置读回 `RF_MODE_AG=0x000c06`、`TX_AGC=0x26262626`；添加 monitor 接口后依次设置信道 1/11/6，读回 `0x000c01`/`0x000c0b`/`0x000c06`，`start`/`stop` 正常；连续 5 次 `insmod` / `rmmod` 无 WARN/oops；`checkpatch.pl` 全部通过。
+
 **风险与备注**
 
 - 不要同时盲抄厂商与 `rtl8xxxu` 的表；以 8188F SDIO 实板验证为准。
 - eFuse 读取失败时不要硬编码正式 MAC，仅记录警告并提供随机 MAC 兜底。
 - 校准流程耗时与稳定性需实板观察，避免在原子上下文执行。
+- M3 的 `tx` / `wake_tx_queue` 为接口占位，实际 TX descriptor、队列发送与流控在 M5 完成；RX 在 M4 完成。
 
 ---
 

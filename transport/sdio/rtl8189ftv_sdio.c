@@ -6,11 +6,16 @@
 #include <linux/string.h>
 #include <linux/mmc/sdio_func.h>
 #include <linux/mmc/sdio_ids.h>
+#include <net/mac80211.h>
 
 #include "rtl8189ftv.h"
 #include "rtl8189ftv_sdio.h"
 #include "rtl8189ftv_pwrseq.h"
 #include "rtl8189ftv_fw.h"
+#include "rtl8189ftv_efuse.h"
+#include "rtl8189ftv_mac.h"
+#include "rtl8189ftv_phy.h"
+#include "rtl8189ftv_ops.h"
 
 #define RTL8189FTV_SDIO_LOCAL_DEVICE_ID	0
 #define RTL8189FTV_SDIO_TX_HIQ_DEVICE_ID	4
@@ -381,6 +386,8 @@ static int rtl8189ftv_sdio_identify_chip(struct rtl8189ftv_dev *rtl)
 	      RTL8189FTV_CHIP_VER_RTL_SHIFT;
 	vendor = (sys_cfg & RTL8189FTV_EXT_VENDOR_ID) >>
 		 RTL8189FTV_EXT_VENDOR_ID_SHIFT;
+	rtl->chip_cut = cut;
+	rtl->chip_vendor = vendor;
 
 	dev_info(rtl->dev,
 		 "RTL8189FTV detected: sys_cfg=0x%08x type=%s cut=%c vendor=%s rf=1T1R\n",
@@ -399,15 +406,18 @@ MODULE_DEVICE_TABLE(sdio, rtl8189ftv_sdio_ids);
 static int rtl8189ftv_probe(struct sdio_func *func,
 			    const struct sdio_device_id *id)
 {
+	struct ieee80211_hw *hw;
 	struct rtl8189ftv_dev *rtl;
 	int ret;
 
-	rtl = devm_kzalloc(&func->dev, sizeof(*rtl), GFP_KERNEL);
-	if (!rtl)
+	hw = ieee80211_alloc_hw(sizeof(*rtl), &rtl8189ftv_ops);
+	if (!hw)
 		return -ENOMEM;
 
+	rtl = hw->priv;
 	rtl->func = func;
 	rtl->dev = &func->dev;
+	rtl->hw = hw;
 	rtl->mac_power_on = false;
 
 	sdio_claim_host(func);
@@ -443,6 +453,36 @@ static int rtl8189ftv_probe(struct sdio_func *func,
 		goto err_power_off;
 	}
 
+	ret = rtl8189ftv_efuse_read(rtl);
+	if (ret) {
+		dev_err(&func->dev, "efuse read failed: %d\n", ret);
+		goto err_power_off;
+	}
+
+	ret = rtl8189ftv_mac_init(rtl);
+	if (ret) {
+		dev_err(&func->dev, "MAC init failed: %d\n", ret);
+		goto err_power_off;
+	}
+
+	ret = rtl8189ftv_phy_init(rtl);
+	if (ret) {
+		dev_err(&func->dev, "PHY init failed: %d\n", ret);
+		goto err_power_off;
+	}
+
+	ret = rtl8189ftv_mac_init_queues(rtl);
+	if (ret) {
+		dev_err(&func->dev, "queue/LLT init failed: %d\n", ret);
+		goto err_power_off;
+	}
+
+	ret = rtl8189ftv_wifi_register(rtl);
+	if (ret) {
+		dev_err(&func->dev, "mac80211 registration failed: %d\n", ret);
+		goto err_power_off;
+	}
+
 	sdio_set_drvdata(func, rtl);
 	dev_info(&func->dev, RTL8189FTV_DRV_NAME ": probed %04x:%04x\n",
 		 func->vendor, func->device);
@@ -450,26 +490,41 @@ static int rtl8189ftv_probe(struct sdio_func *func,
 	return 0;
 
 err_power_off:
+	rtl8189ftv_wifi_unregister(rtl);
 	rtl8189ftv_power_off(rtl);
 
 	sdio_claim_host(func);
 	sdio_disable_func(func);
 	sdio_release_host(func);
+	ieee80211_free_hw(hw);
 	return ret;
 
 err_release:
 	sdio_release_host(func);
+	ieee80211_free_hw(hw);
 	return ret;
 }
 
 static void rtl8189ftv_remove(struct sdio_func *func)
 {
+	struct ieee80211_hw *hw;
 	struct rtl8189ftv_dev *rtl = sdio_get_drvdata(func);
 
 	dev_info(&func->dev, RTL8189FTV_DRV_NAME ": remove\n");
 
-	if (rtl)
+	if (rtl) {
+		hw = rtl->hw;
+		rtl8189ftv_wifi_unregister(rtl);
 		rtl8189ftv_power_off(rtl);
+
+		sdio_set_drvdata(func, NULL);
+
+		sdio_claim_host(func);
+		sdio_disable_func(func);
+		sdio_release_host(func);
+		ieee80211_free_hw(hw);
+		return;
+	}
 
 	sdio_set_drvdata(func, NULL);
 

@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/etherdevice.h>
+#include <linux/kernel.h>
+#include <linux/module.h>
+#include <net/mac80211.h>
+
+#include "rtl8189ftv.h"
+#include "rtl8189ftv_phy.h"
+#include "rtl8189ftv_ops.h"
+
+static struct ieee80211_channel rtl8189ftv_2ghz_channels[] = {
+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1 },
+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2417, .hw_value = 2 },
+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2422, .hw_value = 3 },
+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2427, .hw_value = 4 },
+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2432, .hw_value = 5 },
+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2437, .hw_value = 6 },
+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2442, .hw_value = 7 },
+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2447, .hw_value = 8 },
+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2452, .hw_value = 9 },
+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2457, .hw_value = 10 },
+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2462, .hw_value = 11 },
+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2467, .hw_value = 12 },
+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2472, .hw_value = 13 },
+	{ .band = NL80211_BAND_2GHZ, .center_freq = 2484, .hw_value = 14 },
+};
+
+static struct ieee80211_rate rtl8189ftv_2ghz_rates[] = {
+	{ .bitrate = 10, .hw_value = 0 },
+	{ .bitrate = 20, .hw_value = 1 },
+	{ .bitrate = 55, .hw_value = 2 },
+	{ .bitrate = 110, .hw_value = 3 },
+	{ .bitrate = 60, .hw_value = 4 },
+	{ .bitrate = 90, .hw_value = 5 },
+	{ .bitrate = 120, .hw_value = 6 },
+	{ .bitrate = 180, .hw_value = 7 },
+	{ .bitrate = 240, .hw_value = 8 },
+	{ .bitrate = 360, .hw_value = 9 },
+	{ .bitrate = 480, .hw_value = 10 },
+	{ .bitrate = 540, .hw_value = 11 },
+};
+
+static struct ieee80211_supported_band rtl8189ftv_band_2ghz = {
+	.band = NL80211_BAND_2GHZ,
+	.channels = rtl8189ftv_2ghz_channels,
+	.n_channels = ARRAY_SIZE(rtl8189ftv_2ghz_channels),
+	.bitrates = rtl8189ftv_2ghz_rates,
+	.n_bitrates = ARRAY_SIZE(rtl8189ftv_2ghz_rates),
+	.ht_cap = {
+		.ht_supported = true,
+		.cap = IEEE80211_HT_CAP_SGI_20,
+		.ampdu_factor = IEEE80211_HT_MAX_AMPDU_64K,
+		.ampdu_density = IEEE80211_HT_MPDU_DENSITY_16,
+		.mcs = {
+			.rx_mask = { 0xff },
+			.tx_params = IEEE80211_HT_MCS_TX_DEFINED,
+		},
+	},
+};
+
+static void rtl8189ftv_ops_tx(struct ieee80211_hw *hw,
+			      struct ieee80211_tx_control *control,
+			      struct sk_buff *skb)
+{
+	/* TX descriptor and queueing are implemented in M4. */
+	dev_kfree_skb_any(skb);
+}
+
+static int rtl8189ftv_ops_start(struct ieee80211_hw *hw)
+{
+	struct rtl8189ftv_dev *rtl = hw->priv;
+	struct ieee80211_conf *conf = &hw->conf;
+	int ret;
+
+	dev_info(rtl->dev, "mac80211 start\n");
+
+	ret = rtl8189ftv_phy_enable_rf(rtl);
+	if (ret)
+		return ret;
+
+	if (!conf->chandef.chan)
+		return 0;
+
+	return rtl8189ftv_phy_config_channel(
+		rtl, conf->chandef.chan->hw_value,
+		conf->chandef.width == NL80211_CHAN_WIDTH_40,
+		conf->chandef.center_freq1 > conf->chandef.chan->center_freq);
+}
+
+static void rtl8189ftv_ops_stop(struct ieee80211_hw *hw, bool suspend)
+{
+	struct rtl8189ftv_dev *rtl = hw->priv;
+
+	dev_info(rtl->dev, "mac80211 stop%s\n", suspend ? " (suspend)" : "");
+}
+
+static int rtl8189ftv_ops_add_interface(struct ieee80211_hw *hw,
+					struct ieee80211_vif *vif)
+{
+	return 0;
+}
+
+static void rtl8189ftv_ops_remove_interface(struct ieee80211_hw *hw,
+					    struct ieee80211_vif *vif)
+{
+}
+
+static int rtl8189ftv_ops_config(struct ieee80211_hw *hw, int radio_idx,
+				 u32 changed)
+{
+	struct rtl8189ftv_dev *rtl = hw->priv;
+	struct ieee80211_conf *conf = &hw->conf;
+	bool ht40, sec_ch_above;
+
+	if (!(changed & IEEE80211_CONF_CHANGE_CHANNEL) ||
+	    !conf->chandef.chan)
+		return 0;
+
+	ht40 = conf->chandef.width == NL80211_CHAN_WIDTH_40;
+	sec_ch_above = ht40 &&
+		       conf->chandef.center_freq1 > conf->chandef.chan->center_freq;
+
+	return rtl8189ftv_phy_config_channel(rtl, conf->chandef.chan->hw_value,
+					     ht40, sec_ch_above);
+}
+
+static void rtl8189ftv_ops_configure_filter(struct ieee80211_hw *hw,
+					    unsigned int changed_flags,
+					    unsigned int *total_flags,
+					    u64 multicast)
+{
+	*total_flags = 0;
+}
+
+static void rtl8189ftv_ops_wake_tx_queue(struct ieee80211_hw *hw,
+					 struct ieee80211_txq *txq)
+{
+}
+
+const struct ieee80211_ops rtl8189ftv_ops = {
+	.add_chanctx = ieee80211_emulate_add_chanctx,
+	.remove_chanctx = ieee80211_emulate_remove_chanctx,
+	.change_chanctx = ieee80211_emulate_change_chanctx,
+	.switch_vif_chanctx = ieee80211_emulate_switch_vif_chanctx,
+	.tx = rtl8189ftv_ops_tx,
+	.start = rtl8189ftv_ops_start,
+	.stop = rtl8189ftv_ops_stop,
+	.add_interface = rtl8189ftv_ops_add_interface,
+	.remove_interface = rtl8189ftv_ops_remove_interface,
+	.config = rtl8189ftv_ops_config,
+	.configure_filter = rtl8189ftv_ops_configure_filter,
+	.wake_tx_queue = rtl8189ftv_ops_wake_tx_queue,
+};
+
+int rtl8189ftv_wifi_register(struct rtl8189ftv_dev *rtl)
+{
+	struct ieee80211_hw *hw = rtl->hw;
+	int ret;
+
+	hw->queues = 4;
+	hw->extra_tx_headroom = 40;
+	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
+	hw->wiphy->available_antennas_tx = 1;
+	hw->wiphy->available_antennas_rx = 1;
+	hw->wiphy->bands[NL80211_BAND_2GHZ] = &rtl8189ftv_band_2ghz;
+	hw->wiphy->rts_threshold = 2347;
+
+	SET_IEEE80211_DEV(hw, rtl->dev);
+	SET_IEEE80211_PERM_ADDR(hw, rtl->mac_addr);
+
+	ret = ieee80211_register_hw(hw);
+	if (ret) {
+		dev_err(rtl->dev, "ieee80211_register_hw failed: %d\n", ret);
+		return ret;
+	}
+
+	rtl->hw_registered = true;
+	dev_info(rtl->dev, "mac80211 registered: MAC %pM\n", rtl->mac_addr);
+	return 0;
+}
+
+void rtl8189ftv_wifi_unregister(struct rtl8189ftv_dev *rtl)
+{
+	if (!rtl->hw_registered)
+		return;
+
+	ieee80211_unregister_hw(rtl->hw);
+	rtl->hw_registered = false;
+}

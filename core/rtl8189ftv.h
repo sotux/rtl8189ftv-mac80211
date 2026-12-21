@@ -4,6 +4,7 @@
 
 #include <linux/bits.h>
 #include <linux/device.h>
+#include <linux/if_ether.h>
 #include <linux/mmc/sdio_func.h>
 #include <linux/types.h>
 
@@ -12,7 +13,13 @@
 #define RTL8189FTV_SDIO_VENDOR_ID	0x024c
 #define RTL8189FTV_SDIO_DEVICE_ID	0xf179
 
+#define RTL8189FTV_REG_SYS_ISO_CTRL		0x0000
 #define RTL8189FTV_REG_SYS_FUNC_EN		0x0002
+#define RTL8189FTV_REG_SYS_CLKR			0x0008
+#define RTL8189FTV_REG_AFE_XTAL_CTRL		0x0024
+#define RTL8189FTV_REG_EFUSE_CTRL		0x0030
+#define RTL8189FTV_REG_EFUSE_TEST		0x0034
+#define RTL8189FTV_REG_EFUSE_ACCESS		0x00cf
 #define RTL8189FTV_REG_RSV_CTRL			0x001c
 #define RTL8189FTV_REG_MCUFWDL			0x0080
 #define RTL8189FTV_REG_PWR_STATE		0x00a0
@@ -22,6 +29,10 @@
 #define RTL8189FTV_REG_HMETFR			0x01cc
 
 #define RTL8189FTV_SYS_FUNC_EN_CPU		BIT(2)
+#define RTL8189FTV_SYS_FUNC_ELDR		BIT(12)
+#define RTL8189FTV_SYS_CLKR_LOADER_EN		BIT(5)
+#define RTL8189FTV_SYS_CLKR_ANA8M		BIT(1)
+#define RTL8189FTV_EFUSE_ACCESS_UNLOCK		0x69
 #define RTL8189FTV_RSV_CTRL_IO_EN		BIT(0)
 
 #define RTL8189FTV_MCUFWDL_EN			BIT(0)
@@ -46,15 +57,35 @@
 #define RTL8189FTV_FW_START_ADDRESS		0x1000
 #define RTL8189FTV_FW_PAGE_SIZE			4096
 #define RTL8189FTV_FW_NAME			"rtlwifi/rtl8188fufw.bin"
+#define RTL8189FTV_EFUSE_MAP_LEN		512
+#define RTL8189FTV_EFUSE_MAC_ADDR_OFFSET	0x11a
+#define RTL8189FTV_EFUSE_TX_POWER_OFFSET	0x10
+#define RTL8189FTV_EFUSE_CHANNEL_PLAN_OFFSET	0xb8
+#define RTL8189FTV_EFUSE_XTAL_K_OFFSET		0xb9
+
+struct ieee80211_hw;
 
 struct rtl8189ftv_dev {
 	struct sdio_func *func;
 	struct device *dev;
+	struct ieee80211_hw *hw;
 	u32 sys_cfg;
+	u8 chip_cut;
+	u8 chip_vendor;
 	bool mac_power_on;
+	bool hw_registered;
 	u16 fw_version;
 	u16 fw_subversion;
 	u16 fw_signature;
+	u8 mac_addr[ETH_ALEN];
+	u8 efuse_map[RTL8189FTV_EFUSE_MAP_LEN];
+	u8 cck_tx_power_index[6];
+	u8 ht40_1s_tx_power_index[5];
+	s8 ofdm_tx_power_diff;
+	s8 ht20_tx_power_diff;
+	u8 crystal_cap;
+	u8 channel_plan;
+	u8 current_channel;
 };
 
 #endif /* _RTL8189FTV_H */
