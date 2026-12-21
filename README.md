@@ -4,7 +4,7 @@
 
 本项目的目标是用一个可独立编译、可热加载的 Out-of-Tree 内核模块，替换 Realtek 专有驱动 `rtl8189fs`（源码位于 [`../rtl8189ES_linux`](../rtl8189ES_linux)）。驱动只负责硬件相关部分，802.11 状态机、扫描、认证、关联、速率控制等交给内核 `mac80211` 子系统完成。
 
-> 当前状态：**M1 已完成**——已实现 SDIO 使能/block size 配置、伪地址转换、寄存器读写封装与芯片识别；在 Orange Pi Zero Plus（OpenWrt 25.12.7 / Linux 6.12.122）上读得 `REG_SYS_CFG=0x4415xxxx`（`type=normal`、`cut=A`、`vendor=SMIC`、`rf=1T1R`），并完成 5 次 `insmod` / `rmmod` 验证。下一步为 M2（上电序列与固件下载）。
+> 当前状态：**M2 已完成**——已实现 SDIO 上电序列、CMD52/CMD53 一致性检查、固件下载与 8051 MCU 启动就绪检测。实板（OpenWrt 25.12.7 / Linux 6.12.122）上电后读得 `REG_SYS_CFG=0x10441523`（`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R`），成功下载上游固件 `rtl8188fufw.bin`（payload 20988 字节，ver `0x0004`），`MCUFWDL=0x070505c6`（`WINTINI_RDY` 置位），并通过 5 次 `insmod` / `rmmod` 验证。下一步为 M3（eFuse、MAC/BB/RF 初始化与信道/功率）。
 > 后续所有实现与验证约定见 [Agent.md](./Agent.md)，详细计划见 [docs/implementation-plan.md](./docs/implementation-plan.md)。
 
 ---
@@ -182,7 +182,7 @@ rtl8189ftv-mac80211/
 | 上电 / 下电序列 | `hal/rtl8188f/Hal8188FPwrSeq.c`、`include/Hal8188FPwrSeq.h` |
 | 信道切换/功率设置 | `hal/rtl8188f/rtl8188f_phycfg.c`：`phy_SwChnl8188F()`、`PHY_SetTxPowerLevel8188F()` |
 | 厂商驱动版本 | `v5.7.9_35795.20191128` |
-| 实板芯片识别 | `REG_SYS_CFG` 高位移位：`type=normal`、`cut=A`、`vendor=SMIC`、`rf=1T1R`（`0x4415xxxx`） |
+| 实板芯片识别（上电后） | `REG_SYS_CFG=0x10441523`：`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R` |
 
 ---
 
@@ -206,9 +206,9 @@ $HOME/projects/openwrt/build_dir/target-aarch64_cortex-a53_musl/linux-firmware-2
 
 注意：
 
-- 该文件为 21020 字节、版本 `0x0004`，与厂商内嵌固件（版本 `0x000e`，20306 字节）**不是同一版本**。
+- 该文件为 21020 字节（去掉 32 字节固件头后 payload 20988 字节）、版本 `0x0004`，与厂商内嵌固件（版本 `0x000e`，20306 字节）**不是同一版本**。
 - OpenWrt 当前配置中 `CONFIG_PACKAGE_rtl8188fu-firmware` 未启用。部署时需手动将固件拷贝到板子的 `/lib/firmware/rtlwifi/`，或在 OpenWrt 配置中打开该固件包。
-- 驱动建议使用 `request_firmware()` 加载固件；若上游固件与 SDIO 芯片存在兼容性问题，可从厂商数组导出二进制固件作为备选（例如 `rtl8189ftv_fw.bin`），并在文档中记录版本与来源。
+- 驱动使用 `request_firmware()` 加载 `rtlwifi/rtl8188fufw.bin`；已实板验证上游 `rtl8188fufw.bin` 可成功下载并启动 MCU（`MCUFWDL=0x070505c6`）。如后续发现兼容性问题，可从厂商数组导出二进制固件作为备选（例如 `rtl8189ftv_fw.bin`），并在文档中记录版本与来源。
 
 ---
 
@@ -265,11 +265,13 @@ make -C $KDIR \
 当前 `Kbuild`（后续随功能目录增加对象文件）：
 
 ```make
-ccflags-y += -I$(src)/core -I$(src)/transport/sdio
+ccflags-y += -I$(src)/core -I$(src)/transport/sdio -I$(src)/firmware -I$(src)/platform
 
 obj-m := rtl8189ftv.o
 rtl8189ftv-y := core/rtl8189ftv_core.o \
-		transport/sdio/rtl8189ftv_sdio.o
+		transport/sdio/rtl8189ftv_sdio.o \
+		firmware/rtl8189ftv_fw.o \
+		platform/rtl8189ftv_pwrseq.o
 ```
 
 `NOSTDINC_FLAGS` 与 `KBUILD_EXTRA_SYMBOLS` 的设置可直接类比 OpenWrt 的 `package/kernel/rtl8812au-ct/Makefile`。后续若集成进 OpenWrt，再增加 `KernelPackage` 定义即可，不影响本地秒级迭代。
@@ -334,7 +336,7 @@ hostapd /etc/hostapd.conf
 | --- | --- | --- | --- |
 | M0 | 已完成 | 文档、Out-of-Tree 构建脚本、模块骨架 | 空模块可交叉编译并在板上 `insmod` / `rmmod` |
 | M1 | 已完成 | SDIO probe、寄存器读写、芯片 ID 检测 | 读取芯片寄存器并打印正确值 |
-| M2 | 待开始 | 上电序列与固件下载 | MCU 启动成功，`WINTINI_RDY` 置位，无超时 |
+| M2 | 已完成 | 上电序列与固件下载 | MCU 启动成功，`WINTINI_RDY` 置位，无超时 |
 | M3 | 待开始 | eFuse 解析、MAC/BB/RF 初始化与校准 | 读出有效 MAC 地址、RF 类型；信道/功率可配置 |
 | M4 | 待开始 | RX 路径与中断处理 | 能收到管理帧并交给 mac80211（scan 有结果） |
 | M5 | 待开始 | TX 路径、STA 模式 | 能扫描、关联、DHCP 并传输数据 |

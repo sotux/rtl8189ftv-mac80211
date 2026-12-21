@@ -2,7 +2,7 @@
 
 本文档规划 RTL8189FTV（RTL8188F SDIO）原生 `mac80211` 驱动的实现路线。背景、硬件参数、构建环境和硬性约束见 [README.md](../README.md) 与 [Agent.md](../Agent.md)。
 
-当前状态：**M0、M1 已完成并验证**（Out-of-Tree 构建骨架、SDIO 使能/寄存器读写与芯片识别）——当前进入 M2。
+当前状态：**M0、M1、M2 已完成并验证**（构建骨架、SDIO 寄存器读写/芯片识别、上电序列与固件下载）——当前进入 M3。
 
 ---
 
@@ -108,12 +108,12 @@
 
 - 在 `probe()` 中完成 `sdio_enable_func()`、`sdio_set_block_size(512)`，在 `remove()` 中完成 `sdio_disable_func()`。
 - 实现伪地址到 SDIO Device ID/offset 的转换，以及 `read8/16/32/n`、`write8/16/32/n` 封装；未上电阶段对 IOREG `< 0x100` 与本地访问使用 CMD52，同时保留上电后的 CMD53 路径。
-- 实板读取 `REG_SYS_CFG` 得到 `0x4415xxxx`，解析为 `type=normal`、`cut=A`、`vendor=SMIC`、`rf=1T1R`；首次读值 `0x441500ea`，重新使能后为 `0x44150010`（高 16 位稳定，低 16 位为易变状态位）。
+- M1 阶段未上电时读取 `REG_SYS_CFG` 得到 `0x4415xxxx` 并解析为 `cut=A`；M2 按厂商流程改为先上电再识别，实测正确值为 `0x10441523`（`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R`），因此芯片识别必须在 `power_on` 之后进行。
 - 连续 5 次 `insmod` / `rmmod` 成功，`dmesg` 无 oops/WARN，`checkpatch.pl` 通过。
 
 ---
 
-### M2：上电序列与固件下载
+### M2：上电序列与固件下载（已完成）
 
 **目标**：完成芯片上电，成功下载 NIC 固件并确认 8051 MCU 启动就绪。
 
@@ -147,9 +147,17 @@
 
 **风险与备注**
 
-- 厂商内嵌固件为 v0x000e（20306 字节），上游 `rtl8188fufw.bin` 为 v0x0004（21020 字节），必须实板验证兼容性。
+- 厂商内嵌固件为 v0x000e（20306 字节），上游 `rtl8188fufw.bin` 为 v0x0004（21020 字节）；已实板验证上游固件可用于本驱动。
 - OpenWrt 默认未安装 `rtl8188fu-firmware`，测试前需手动放到板子 `/lib/firmware/rtlwifi/`。
 - 固件下载依赖 SDIO CMD53 批量写，确认 block 边界与长度对齐处理正确。
+
+**验证记录（2026-12-21）**
+
+- 实现 `platform/rtl8189ftv_pwrseq.c`：移植 `card_enable_flow` / `card_disable_flow` 精简解析器，完成 `REG_CR` CMD52/CMD53 一致性检查与 `0x1b8` scratch 寄存器读写测试。
+- 实现 `firmware/rtl8189ftv_fw.c`：`request_firmware("rtlwifi/rtl8188fufw.bin")`、固件头解析（32 字节，签名 `0x88f1`）、分页 4 KiB 写入、校验和轮询、`_FWFreeToGo()` 等待 `MCUFWDL_RDY | FWDL_ChkSum_rpt | WINTINI_RDY | RAM_DL_SEL`。
+- 实板下载 payload 20988 字节，版本 `0x0004`，耗时约 110–120 ms；`MCUFWDL=0x070505c6`，`WINTINI_RDY` 置位。
+- 上电后芯片识别为 `sys_cfg=0x10441523`（`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R`），已修正 M1 未上电读值的误判。
+- 连续 5 次 `insmod` / `rmmod`，每次完整执行上电 -> 识别 -> 下载固件 -> 下电，全部成功；`checkpatch.pl` 全部通过。
 
 ---
 

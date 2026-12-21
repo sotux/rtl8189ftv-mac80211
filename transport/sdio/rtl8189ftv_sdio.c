@@ -9,6 +9,8 @@
 
 #include "rtl8189ftv.h"
 #include "rtl8189ftv_sdio.h"
+#include "rtl8189ftv_pwrseq.h"
+#include "rtl8189ftv_fw.h"
 
 #define RTL8189FTV_SDIO_LOCAL_DEVICE_ID	0
 #define RTL8189FTV_SDIO_TX_HIQ_DEVICE_ID	4
@@ -423,9 +425,23 @@ static int rtl8189ftv_probe(struct sdio_func *func,
 	}
 	sdio_release_host(func);
 
+	ret = rtl8189ftv_power_on(rtl);
+	if (ret) {
+		dev_err(&func->dev, "power on failed: %d\n", ret);
+		goto err_power_off;
+	}
+
 	ret = rtl8189ftv_sdio_identify_chip(rtl);
-	if (ret)
-		goto err_disable;
+	if (ret) {
+		dev_err(&func->dev, "chip identification failed: %d\n", ret);
+		goto err_power_off;
+	}
+
+	ret = rtl8189ftv_fw_download(rtl);
+	if (ret) {
+		dev_err(&func->dev, "firmware download failed: %d\n", ret);
+		goto err_power_off;
+	}
 
 	sdio_set_drvdata(func, rtl);
 	dev_info(&func->dev, RTL8189FTV_DRV_NAME ": probed %04x:%04x\n",
@@ -433,7 +449,9 @@ static int rtl8189ftv_probe(struct sdio_func *func,
 
 	return 0;
 
-err_disable:
+err_power_off:
+	rtl8189ftv_power_off(rtl);
+
 	sdio_claim_host(func);
 	sdio_disable_func(func);
 	sdio_release_host(func);
@@ -446,7 +464,13 @@ err_release:
 
 static void rtl8189ftv_remove(struct sdio_func *func)
 {
+	struct rtl8189ftv_dev *rtl = sdio_get_drvdata(func);
+
 	dev_info(&func->dev, RTL8189FTV_DRV_NAME ": remove\n");
+
+	if (rtl)
+		rtl8189ftv_power_off(rtl);
+
 	sdio_set_drvdata(func, NULL);
 
 	sdio_claim_host(func);
