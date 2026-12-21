@@ -2,7 +2,7 @@
 
 本文档规划 RTL8189FTV（RTL8188F SDIO）原生 `mac80211` 驱动的实现路线。背景、硬件参数、构建环境和硬性约束见 [README.md](../README.md) 与 [Agent.md](../Agent.md)。
 
-当前状态：**M0 已完成并验证**（`Makefile`、`Kbuild`、`.gitignore` 及按功能分目录的 `core/`、`transport/sdio/` 最小骨架）——当前进入 M1。
+当前状态：**M0、M1 已完成并验证**（Out-of-Tree 构建骨架、SDIO 使能/寄存器读写与芯片识别）——当前进入 M2。
 
 ---
 
@@ -63,7 +63,7 @@
 
 ---
 
-### M1：SDIO 枚举、寄存器读写与芯片识别
+### M1：SDIO 枚举、寄存器读写与芯片识别（已完成）
 
 **目标**：驱动成功绑定 `0x024c:0xF179`，能稳定读写芯片寄存器，并确认目标芯片为 8188F 系列。
 
@@ -103,6 +103,13 @@
 - 必须确保厂商 `8189fs` 已卸载，否则 SDIO 设备会被旧驱动占用。
 - 访问寄存器需持有 `sdio_claim_host()`（除非确认使用无锁上下文），并避免在原子上下文调用。
 - 参考 SDIO 驱动结构：Linux `drivers/bluetooth/btmrvl_sdio.c`、SiliconLabs `linux-sdio-driver`。
+
+**验证记录（2026-12-21）**
+
+- 在 `probe()` 中完成 `sdio_enable_func()`、`sdio_set_block_size(512)`，在 `remove()` 中完成 `sdio_disable_func()`。
+- 实现伪地址到 SDIO Device ID/offset 的转换，以及 `read8/16/32/n`、`write8/16/32/n` 封装；未上电阶段对 IOREG `< 0x100` 与本地访问使用 CMD52，同时保留上电后的 CMD53 路径。
+- 实板读取 `REG_SYS_CFG` 得到 `0x4415xxxx`，解析为 `type=normal`、`cut=A`、`vendor=SMIC`、`rf=1T1R`；首次读值 `0x441500ea`，重新使能后为 `0x44150010`（高 16 位稳定，低 16 位为易变状态位）。
+- 连续 5 次 `insmod` / `rmmod` 成功，`dmesg` 无 oops/WARN，`checkpatch.pl` 通过。
 
 ---
 

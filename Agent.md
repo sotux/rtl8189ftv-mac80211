@@ -14,7 +14,7 @@
 
 **只允许修改本仓库。** 除非用户明确要求，不要修改 `rtl8189ES_linux` 或 `openwrt` 中的任何文件。
 
-当前状态：M0 已完成，仓库包含 `Makefile`、`Kbuild`、`.gitignore` 及按功能分目录的最小模块骨架（`core/rtl8189ftv_core.c`、`core/rtl8189ftv.h`、`transport/sdio/rtl8189ftv_sdio.c` 等），并已在实板验证 `insmod` / `rmmod`。下一步为 M1；后续按本文第 5 节顺序推进，不要跳过 M1/M2 直接调网络协议。
+当前状态：M0 与 M1 已完成。仓库已包含 Out-of-Tree 构建骨架、SDIO 使能与寄存器读写封装、芯片识别（实板读得 `REG_SYS_CFG=0x4415xxxx`：`type=normal`、`cut=A`、`vendor=SMIC`、`rf=1T1R`），并通过 5 次实板 `insmod` / `rmmod` 验证。下一步为 M2；后续按本文第 5 节顺序推进，不要跳过 M2 直接调网络协议。
 
 ---
 
@@ -44,6 +44,7 @@
 - SDIO 设备挂在 `&mmc1`（控制器 `1c10000.mmc`），4-bit，`non-removable`，子节点 `wifi@1`（function 1）。
 - 板上实际枚举路径为 `/sys/bus/sdio/devices/mmc0:0001:1`（Linux host 编号，DT 节点 `mmc@1c10000/wifi@1`）。
 - SDIO ID：`0x024c:0xF179`，厂商驱动 `driver_data = RTL8188F`。
+- 实板芯片识别：`REG_SYS_CFG` 读回 `0x4415xxxx`，`type=normal`、`cut=A`、`vendor=SMIC`、`rf=1T1R`（低 16 位可能随 SDIO function 重新使能变化）。
 - 供电 `reg_vcc3v3` 固定 3.3V，DTS 中没有独立的 WiFi reset/power GPIO。
 - 芯片为 802.11n 1T1R 2.4 GHz，与 RTL8188FU 同代基带，差别主要是 SDIO 接口。
 

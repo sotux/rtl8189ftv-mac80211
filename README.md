@@ -4,7 +4,7 @@
 
 本项目的目标是用一个可独立编译、可热加载的 Out-of-Tree 内核模块，替换 Realtek 专有驱动 `rtl8189fs`（源码位于 [`../rtl8189ES_linux`](../rtl8189ES_linux)）。驱动只负责硬件相关部分，802.11 状态机、扫描、认证、关联、速率控制等交给内核 `mac80211` 子系统完成。
 
-> 当前状态：**M0 已完成**——已建立 Out-of-Tree 构建骨架与最小 SDIO 驱动模块（`core/rtl8189ftv_core.c`、`core/rtl8189ftv.h`、`transport/sdio/rtl8189ftv_sdio.c` 等），并已在 Orange Pi Zero Plus（OpenWrt 25.12.7 / Linux 6.12.122）上通过 `insmod` / `rmmod` 验证。下一步为 M1（SDIO 寄存器读写与芯片识别）。
+> 当前状态：**M1 已完成**——已实现 SDIO 使能/block size 配置、伪地址转换、寄存器读写封装与芯片识别；在 Orange Pi Zero Plus（OpenWrt 25.12.7 / Linux 6.12.122）上读得 `REG_SYS_CFG=0x4415xxxx`（`type=normal`、`cut=A`、`vendor=SMIC`、`rf=1T1R`），并完成 5 次 `insmod` / `rmmod` 验证。下一步为 M2（上电序列与固件下载）。
 > 后续所有实现与验证约定见 [Agent.md](./Agent.md)，详细计划见 [docs/implementation-plan.md](./docs/implementation-plan.md)。
 
 ---
@@ -182,6 +182,7 @@ rtl8189ftv-mac80211/
 | 上电 / 下电序列 | `hal/rtl8188f/Hal8188FPwrSeq.c`、`include/Hal8188FPwrSeq.h` |
 | 信道切换/功率设置 | `hal/rtl8188f/rtl8188f_phycfg.c`：`phy_SwChnl8188F()`、`PHY_SetTxPowerLevel8188F()` |
 | 厂商驱动版本 | `v5.7.9_35795.20191128` |
+| 实板芯片识别 | `REG_SYS_CFG` 高位移位：`type=normal`、`cut=A`、`vendor=SMIC`、`rf=1T1R`（`0x4415xxxx`） |
 
 ---
 
@@ -332,7 +333,7 @@ hostapd /etc/hostapd.conf
 | 阶段 | 状态 | 内容 | 验收标准 |
 | --- | --- | --- | --- |
 | M0 | 已完成 | 文档、Out-of-Tree 构建脚本、模块骨架 | 空模块可交叉编译并在板上 `insmod` / `rmmod` |
-| M1 | 待开始 | SDIO probe、寄存器读写、芯片 ID 检测 | 读取芯片寄存器并打印正确值 |
+| M1 | 已完成 | SDIO probe、寄存器读写、芯片 ID 检测 | 读取芯片寄存器并打印正确值 |
 | M2 | 待开始 | 上电序列与固件下载 | MCU 启动成功，`WINTINI_RDY` 置位，无超时 |
 | M3 | 待开始 | eFuse 解析、MAC/BB/RF 初始化与校准 | 读出有效 MAC 地址、RF 类型；信道/功率可配置 |
 | M4 | 待开始 | RX 路径与中断处理 | 能收到管理帧并交给 mac80211（scan 有结果） |
