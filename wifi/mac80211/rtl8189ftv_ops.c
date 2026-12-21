@@ -6,6 +6,7 @@
 
 #include "rtl8189ftv.h"
 #include "rtl8189ftv_phy.h"
+#include "rtl8189ftv_rx.h"
 #include "rtl8189ftv_ops.h"
 
 static struct ieee80211_channel rtl8189ftv_2ghz_channels[] = {
@@ -78,19 +79,25 @@ static int rtl8189ftv_ops_start(struct ieee80211_hw *hw)
 	if (ret)
 		return ret;
 
-	if (!conf->chandef.chan)
-		return 0;
+	if (conf->chandef.chan) {
+		ret = rtl8189ftv_phy_config_channel(
+			rtl, conf->chandef.chan->hw_value,
+			conf->chandef.width == NL80211_CHAN_WIDTH_40,
+			conf->chandef.center_freq1 >
+				conf->chandef.chan->center_freq);
+		if (ret)
+			return ret;
+	}
 
-	return rtl8189ftv_phy_config_channel(
-		rtl, conf->chandef.chan->hw_value,
-		conf->chandef.width == NL80211_CHAN_WIDTH_40,
-		conf->chandef.center_freq1 > conf->chandef.chan->center_freq);
+	rtl8189ftv_rx_start(rtl);
+	return 0;
 }
 
 static void rtl8189ftv_ops_stop(struct ieee80211_hw *hw, bool suspend)
 {
 	struct rtl8189ftv_dev *rtl = hw->priv;
 
+	rtl8189ftv_rx_stop(rtl);
 	dev_info(rtl->dev, "mac80211 stop%s\n", suspend ? " (suspend)" : "");
 }
 
@@ -129,7 +136,31 @@ static void rtl8189ftv_ops_configure_filter(struct ieee80211_hw *hw,
 					    unsigned int *total_flags,
 					    u64 multicast)
 {
-	*total_flags = 0;
+	struct rtl8189ftv_dev *rtl = hw->priv;
+
+	rtl8189ftv_rx_config_filters(rtl, *total_flags);
+	*total_flags &= FIF_ALLMULTI | FIF_FCSFAIL | FIF_BCN_PRBRESP_PROMISC |
+			FIF_CONTROL | FIF_OTHER_BSS | FIF_PSPOLL | FIF_PROBE_REQ;
+}
+
+static void rtl8189ftv_ops_sw_scan_start(struct ieee80211_hw *hw,
+					 struct ieee80211_vif *vif,
+					 const u8 *mac_addr)
+{
+	struct rtl8189ftv_dev *rtl = hw->priv;
+
+	if (rtl8189ftv_debug)
+		dev_info(rtl->dev, "sw scan start on channel %u\n",
+			 rtl->current_channel);
+}
+
+static void rtl8189ftv_ops_sw_scan_complete(struct ieee80211_hw *hw,
+					    struct ieee80211_vif *vif)
+{
+	struct rtl8189ftv_dev *rtl = hw->priv;
+
+	if (rtl8189ftv_debug)
+		dev_info(rtl->dev, "sw scan complete\n");
 }
 
 static void rtl8189ftv_ops_wake_tx_queue(struct ieee80211_hw *hw,
@@ -150,6 +181,8 @@ const struct ieee80211_ops rtl8189ftv_ops = {
 	.config = rtl8189ftv_ops_config,
 	.configure_filter = rtl8189ftv_ops_configure_filter,
 	.wake_tx_queue = rtl8189ftv_ops_wake_tx_queue,
+	.sw_scan_start = rtl8189ftv_ops_sw_scan_start,
+	.sw_scan_complete = rtl8189ftv_ops_sw_scan_complete,
 };
 
 int rtl8189ftv_wifi_register(struct rtl8189ftv_dev *rtl)

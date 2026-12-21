@@ -5,6 +5,7 @@
 #include <linux/types.h>
 
 struct rtl8189ftv_dev;
+struct sdio_func;
 
 #define RTL8189FTV_SDIO_LOCAL_BASE	0x10250000
 #define RTL8189FTV_SDIO_IOREG_BASE	0x10260000
@@ -28,5 +29,19 @@ int rtl8189ftv_sdio_write16(struct rtl8189ftv_dev *rtl, u32 addr, u16 val);
 int rtl8189ftv_sdio_write32(struct rtl8189ftv_dev *rtl, u32 addr, u32 val);
 int rtl8189ftv_sdio_writen(struct rtl8189ftv_dev *rtl, u32 addr,
 			   const void *buf, size_t len);
+
+int rtl8189ftv_sdio_local_read(struct rtl8189ftv_dev *rtl, u16 offset,
+			       void *buf, size_t len);
+int rtl8189ftv_sdio_local_write(struct rtl8189ftv_dev *rtl, u16 offset,
+				const void *buf, size_t len);
+int rtl8189ftv_sdio_local_read_raw(struct rtl8189ftv_dev *rtl, u16 offset,
+				   void *buf, size_t len);
+int rtl8189ftv_sdio_local_write_raw(struct rtl8189ftv_dev *rtl, u16 offset,
+				    const void *buf, size_t len);
+int rtl8189ftv_sdio_read_rx_fifo(struct rtl8189ftv_dev *rtl, u32 seq,
+				 void *buf, size_t len);
+int rtl8189ftv_sdio_claim_irq(struct rtl8189ftv_dev *rtl,
+			      void (*handler)(struct sdio_func *func));
+void rtl8189ftv_sdio_release_irq(struct rtl8189ftv_dev *rtl);
 
 #endif /* _RTL8189FTV_SDIO_H */

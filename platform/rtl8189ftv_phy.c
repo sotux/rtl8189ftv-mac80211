@@ -1040,5 +1040,10 @@ int rtl8189ftv_phy_init(struct rtl8189ftv_dev *rtl)
 	if (ret)
 		return ret;
 
+	ret = rtl8189ftv_phy_update32(rtl, REG_FPGA0_RF_MODE, 0,
+				      FPGA_RF_MODE_CCK | FPGA_RF_MODE_OFDM);
+	if (ret)
+		return ret;
+
 	return rtl8189ftv_phy_config_channel(rtl, 6, false, false);
 }

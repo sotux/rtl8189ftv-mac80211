@@ -2,7 +2,7 @@
 
 本文档规划 RTL8189FTV（RTL8188F SDIO）原生 `mac80211` 驱动的实现路线。背景、硬件参数、构建环境和硬性约束见 [README.md](../README.md) 与 [Agent.md](../Agent.md)。
 
-当前状态：**M0、M1、M2、M3 已完成并验证**（构建骨架、SDIO 寄存器读写/芯片识别、上电序列与固件下载、eFuse 与 MAC/BB/RF/信道初始化及 mac80211 注册）——下一步进入 M4。
+当前状态：**M0、M1、M2、M3、M4 已完成并验证**（构建骨架、SDIO 寄存器读写/芯片识别、上电序列与固件下载、eFuse 与 MAC/BB/RF/信道初始化、mac80211 注册、RX 路径与扫描）——下一步进入 M5。
 
 ---
 
@@ -219,7 +219,7 @@
 
 ---
 
-### M4：RX 路径与扫描
+### M4：RX 路径与扫描（已完成）
 
 **目标**：接收管理帧并上交 `mac80211`，使 `iw dev wlan0 scan` 能列出周边 AP。
 
@@ -250,11 +250,31 @@
 - 抓取到 Beacon/Probe Response 后能正确解析并上报。
 - 中断屏蔽/恢复逻辑正确，`rmmod` 时无 IRQ 残留。
 
+**实现与验证记录**
+
+- 实现 `transport/sdio/` 本地寄存器 CMD52 读写（HIMR/HISR/RX0_REQ_LEN）、`WLAN_RX0FF` RX FIFO 读取（`seq` 轮转、`RND4`、>512 字节按块对齐）与 `sdio_claim_irq` / `sdio_release_irq` 封装。
+- 实现 `wifi/mac80211/rtl8189ftv_rx.c`：
+  - SDIO IRQ 回调在 host 已 claim 状态下直接写 `HIMR=0` 屏蔽中断并调度 workqueue；worker 读取 `HISR`、清除错误位、循环读取 `RX0_REQ_LEN` 与 RX FIFO，结束后恢复 `HIMR=RX_REQUEST`；
+  - 解析 24 字节 RX descriptor（pkt_len/crc/icv/drvinfo_sz/security/shift/phy_stats/swdec/rpt_sel/rate/bw/tsfl），按 8 字节对齐遍历聚合缓冲区中的多个帧；
+  - C2H（`rpt_sel=1`）只计数/调试输出，不上交 mac80211；
+  - PHY status 解析 CCK/OFDM RSSI 与 short GI；合法帧通过 `ieee80211_rx_irqsafe()` 上报；
+  - RX 过滤：`REG_RCR`、`REG_MAR`、`REG_RXFLTMAP0/1/2`，并实现 `FIF_BCN_PRBRESP_PROMISC` / `FIF_CONTROL` / `FIF_OTHER_BSS` 等切换。
+- 实现 `sw_scan_start` / `sw_scan_complete` 回调与 `configure_filter` 接入；`start` 中启用 RX 中断，`stop` 中关闭中断并 `cancel_work_sync()`。
+- 修复 M3 遗漏的接收使能：`REG_CR` 置 `MACTXEN|MACRXEN`（BIT6|BIT7）、`REG_FPGA0_RF_MODE` 置 CCK/OFDM 使能（BIT24|BIT25），并在初始化时设置 `REG_MSR=station`；同时配置 SDIO RX 聚合（`REG_TRXDMA_CTRL.BIT2`、`REG_RXDMA_AGG_PG_TH=0x010f`、`REG_RXDMA_MODE_CTRL`）。
+- 实板验证（OpenWrt 25.12.7 / Linux 6.12.122）：
+  - `iw dev wlan0 scan` 稳定返回 23–27 个 2.4 GHz BSS；多包聚合读取（如 `req_len=5916 readlen=6144`）解析正常；
+  - 连续 3 次“加载 → 创建接口 → up → scan → down → 卸载”循环 scan_rc=0，无 WARN/BUG/oops；
+  - 5 次 `insmod` / `rmmod` 循环无异常；接口保持 up 时直接 `rmmod` 可正确触发 `mac80211 stop` 并释放中断，无 IRQ 残留；
+  - 连续 3 次接口 up/down 无异常；`checkpatch.pl` 通过。
+- 调试参数：`insmod rtl8189ftv.ko debug=3`（bit0 RX 帧、bit1 IRQ/HISR/HIMR）。
+
 **风险与备注**
 
 - 描述符为小端位域，注意字节序和结构对齐。
 - 固件可能上报 C2H 事件，必须与普通数据帧区分。
 - 不在硬中断上下文中做 `sdio_read` 或 `ieee80211_rx` 重活。
+- RX 聚合缓冲区的最后一个包可能因 8 字节对齐而超出 `RX0_REQ_LEN` 几个字节，校验时必须先按未对齐长度判断，再按 `round_up(..., 8)` 推进 offset。
+- 驱动不自动创建 netdev，手动测试需 `iw phy <phy> interface add wlan0 type managed`。
 
 ---
 

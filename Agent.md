@@ -14,7 +14,7 @@
 
 **只允许修改本仓库。** 除非用户明确要求，不要修改 `rtl8189ES_linux` 或 `openwrt` 中的任何文件。
 
-当前状态：M0、M1、M2、M3 已完成。仓库已包含 Out-of-Tree 构建骨架、SDIO 寄存器读写、上电/下电序列、固件下载、eFuse 解析、MAC/BB/RF 初始化、LLT/队列初始化与 `mac80211` 注册；上电后实板读得 `REG_SYS_CFG=0x10441523`（`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R`），`iw phy` 显示 2.4 GHz 1–14 信道与 HT20 MCS 0–7，monitor 接口信道 1/11/6 切换读回正确，并通过 5 次实板 `insmod` / `rmmod` 验证。下一步为 M4（RX 路径与扫描）；后续按本文第 5 节顺序推进。
+当前状态：M0、M1、M2、M3、M4 已完成。仓库已包含 Out-of-Tree 构建骨架、SDIO 寄存器读写、上电/下电序列、固件下载、eFuse 解析、MAC/BB/RF 初始化、LLT/队列初始化、`mac80211` 注册与 RX 路径；上电后实板读得 `REG_SYS_CFG=0x10441523`（`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R`），`iw phy` 显示 2.4 GHz 1–14 信道与 HT20 MCS 0–7，`iw dev wlan0 scan` 在实板稳定发现 23–27 个周边 BSS，连续扫描与 5 次实板 `insmod` / `rmmod` 无 WARN/oops。下一步为 M5（TX 路径与 STA 模式）；后续按本文第 5 节顺序推进。
 
 ---
 
@@ -47,6 +47,13 @@
 - 实板芯片识别（必须在上电后读取）：`REG_SYS_CFG=0x10441523`，`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R`。未上电时读取可能得到误导值（如 `0x4415xxxx`/`cut=A` 或 `0`）。
 - 固件：上游 `rtlwifi/rtl8188fufw.bin`（payload 20988 字节，ver `0x0004`）已在实板验证可下载；下载后 `MCUFWDL=0x070505c6`，`WINTINI_RDY` 置位。板上需手动放置到 `/lib/firmware/rtlwifi/`（OpenWrt 未启用固件包）。
 - 本板 eFuse：物理内容仅 18 字节（两个 section，logical map 0x000–0x00f，`rtl_id=0x8129`），`0x11A` MAC 地址为 `0xff`，channel plan/tx power/crystal 字段为空；驱动按规则警告并回退随机 MAC，TX 功率使用默认值（CCK `0x22`、HT40 `0x27`），crystal cap 默认 `0x20`。
+- SDIO RX/中断要点（M4 已验证）：
+  - 本地寄存器：`SDIO_REG_HIMR=0x0014`、`HISR=0x0018`、`RX0_REQ_LEN=0x001C`（local device 0，偏移即 CMD52 地址）；HIMR 只需 `RX_REQUEST=BIT(0)`。
+  - `sdio_claim_irq` 回调运行在 SDIO 核心线程中且 **host 已被 claim**，回调内不可调用会 `sdio_claim_host()` 的寄存器读写封装；驱动在回调中直接 CMD52 写 HIMR=0 屏蔽中断，再用 workqueue 在进程上下文读取 `RX0_REQ_LEN` / RX FIFO 并在结束时恢复 HIMR。
+  - RX FIFO 通过 `WLAN_RX0FF_DEVICE_ID(7)`、`ftaddr=(7<<13)|(seq&3)` 读取；每次读取后 `seq++`；长度 `RND4`，大于 512 字节时按 512 字节块对齐读取（与厂商 `rtw_sdio_cmd53_align_size` 一致）。
+  - RX 聚合：`REG_TRXDMA_CTRL(0x010C).BIT(2)`、`REG_RXDMA_AGG_PG_TH(0x0280)=0x010f`、`REG_RXDMA_MODE_CTRL(0x0290)` 置 `BIT(1)|(3<<2)`；单次 `RX0_REQ_LEN` 可包含多个 24 字节 descriptor 帧，按 `round_up(24 + drvinfo_sz + shift + pkt_len, 8)` 遍历。
+  - 让硬件真正开始接收必须同时满足：`REG_CR(0x0100)` 置 `MACTXEN|MACRXEN`（BIT6|BIT7）、`REG_FPGA0_RF_MODE(0x0800)` 置 CCK/OFDM 使能（BIT24|BIT25）、`REG_RCR(0x0608)` 与 `REG_RXFLTMAP0/1/2` 配置允许管理帧；M3 最初遗漏了 MAC RX/TX 与 CCK/OFDM 位，M4 已补上。
+  - 扫描/接口手动测试：驱动不自动创建 netdev，需 `iw phy "$phy" interface add wlan0 type managed` 后 `ip link set wlan0 up`。
 - 供电 `reg_vcc3v3` 固定 3.3V，DTS 中没有独立的 WiFi reset/power GPIO。
 - 芯片为 802.11n 1T1R 2.4 GHz，与 RTL8188FU 同代基带，差别主要是 SDIO 接口。
 
@@ -216,9 +223,9 @@ rtl8189ftv-mac80211/
    - 移植初始化表、信道切换、功率设置、校准。
    - LLT 与 SDIO 队列初始化。
    - `iw phy` 能看到正确的频段/信道能力；monitor 接口信道切换读回正确。
-5. **M4 RX 路径**
+5. **M4 RX 路径（已完成）**
    - 中断 -> 线程/工作队列 -> 读取 RX FIFO -> 解析 RX status -> `ieee80211_rx_irqsafe()`。
-   - 先用监听/扫描验证管理帧接收。
+   - 已实现 RX 过滤、C2H 分流与 `sw_scan_start` / `sw_scan_complete`；`iw dev wlan0 scan` 可发现 20+ 个 BSS。
 6. **M5 TX 路径与 STA 模式**
    - 实现 TX descriptor 填充、队列选择、流控。
    - 扫描、关联、DHCP、ping、iperf3 验证。
@@ -325,7 +332,7 @@ iw dev wlan0 scan | head -50
 - **M1**：寄存器读回值与预期一致；重点看 `dmesg` 与 `/sys/bus/sdio/devices`。
 - **M2**：`dmesg` 打印固件版本、下载成功、`WINTINI_RDY`。
 - **M3**：`iw phy` 展示 2.4 GHz 信道与 HT 能力；本板 eFuse 无 MAC 时打印警告并回退随机地址；可添加 monitor 接口切换 1/11/6 并检查 `RF_MODE_AG` 读回值。
-- **M4**：`iw dev wlan0 scan` 能列出周边 AP。
+- **M4**：`iw dev wlan0 scan` 能列出周边 AP；可加载 `debug=3` 观察 RX/IRQ 日志。
 - **M5**：`wpa_supplicant` 关联成功，`udhcpc` 获取 IP，`ping` 网关，`iperf3` 打流。
 - **M6**：`hostapd` 启动，客户端关联并获取 IP。
 

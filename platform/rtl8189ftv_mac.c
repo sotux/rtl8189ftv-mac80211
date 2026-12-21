@@ -75,6 +75,10 @@ int rtl8189ftv_mac_init(struct rtl8189ftv_dev *rtl)
 #define RTL8189FTV_REG_TDECTRL			0x0208
 #define RTL8189FTV_REG_PBP			0x0104
 #define RTL8189FTV_REG_RX_DRVINFO_SZ		0x060f
+#define RTL8189FTV_REG_CR			0x0100
+#define RTL8189FTV_REG_MSR			0x0102
+#define RTL8189FTV_CR_MACTXEN			BIT(6)
+#define RTL8189FTV_CR_MACRXEN			BIT(7)
 
 #define RTL8189FTV_TX_TOTAL_PAGES		0xf7
 #define RTL8189FTV_TX_PAGE_NUM_HPQ		0x0c
@@ -92,6 +96,7 @@ int rtl8189ftv_mac_init_queues(struct rtl8189ftv_dev *rtl)
 	u32 val32;
 	u16 val16;
 	u8 page_num_pubq;
+	u8 val8;
 	int ret;
 	int i;
 
@@ -188,8 +193,25 @@ int rtl8189ftv_mac_init_queues(struct rtl8189ftv_dev *rtl)
 	if (ret)
 		return ret;
 
+	ret = rtl8189ftv_sdio_read8(rtl, RTL8189FTV_REG_CR, &val8);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_CR,
+				     val8 | RTL8189FTV_CR_MACTXEN |
+				     RTL8189FTV_CR_MACRXEN);
+	if (ret)
+		return ret;
+
+	ret = rtl8189ftv_sdio_read8(rtl, RTL8189FTV_REG_MSR, &val8);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_MSR,
+				     (val8 & ~0x3) | 0x2);
+	if (ret)
+		return ret;
+
 	dev_info(rtl->dev,
-		 "queues initialized: hq=%u lq=%u nq=%u pubq=%u LLT ok\n",
+		 "queues initialized: hq=%u lq=%u nq=%u pubq=%u LLT ok, MAC RX/TX enabled\n",
 		 RTL8189FTV_TX_PAGE_NUM_HPQ,
 		 RTL8189FTV_TX_PAGE_NUM_LPQ,
 		 RTL8189FTV_TX_PAGE_NUM_NPQ, page_num_pubq);

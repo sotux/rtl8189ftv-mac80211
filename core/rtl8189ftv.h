@@ -7,6 +7,7 @@
 #include <linux/if_ether.h>
 #include <linux/mmc/sdio_func.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 
 #define RTL8189FTV_DRV_NAME		"rtl8189ftv"
 
@@ -57,6 +58,7 @@
 #define RTL8189FTV_FW_START_ADDRESS		0x1000
 #define RTL8189FTV_FW_PAGE_SIZE			4096
 #define RTL8189FTV_FW_NAME			"rtlwifi/rtl8188fufw.bin"
+#define RTL8189FTV_RX_DMA_SIZE		0x4000
 #define RTL8189FTV_EFUSE_MAP_LEN		512
 #define RTL8189FTV_EFUSE_MAC_ADDR_OFFSET	0x11a
 #define RTL8189FTV_EFUSE_TX_POWER_OFFSET	0x10
@@ -64,6 +66,11 @@
 #define RTL8189FTV_EFUSE_XTAL_K_OFFSET		0xb9
 
 struct ieee80211_hw;
+
+#define RTL8189FTV_DEBUG_RX		BIT(0)
+#define RTL8189FTV_DEBUG_IRQ		BIT(1)
+
+extern unsigned int rtl8189ftv_debug;
 
 struct rtl8189ftv_dev {
 	struct sdio_func *func;
@@ -74,6 +81,16 @@ struct rtl8189ftv_dev {
 	u8 chip_vendor;
 	bool mac_power_on;
 	bool hw_registered;
+	bool irq_claimed;
+	bool rx_enabled;
+	u32 rcr;
+	u32 rx_fifo_seq;
+	u8 *rx_buf;
+	struct work_struct rx_work;
+	unsigned long rx_packets;
+	unsigned long rx_c2h;
+	unsigned long rx_dropped;
+	unsigned long rx_errors;
 	u16 fw_version;
 	u16 fw_subversion;
 	u16 fw_signature;
