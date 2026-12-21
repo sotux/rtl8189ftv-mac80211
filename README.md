@@ -1,0 +1,344 @@
+# rtl8189ftv-mac80211
+
+面向 **Orange Pi Zero Plus（Allwinner H5）** 板载 **Realtek RTL8189FTV（SDIO）** 的原生 Linux `mac80211` 驱动项目。
+
+本项目的目标是用一个可独立编译、可热加载的 Out-of-Tree 内核模块，替换 Realtek 专有驱动 `rtl8189fs`（源码位于 [`../rtl8189ES_linux`](../rtl8189ES_linux)）。驱动只负责硬件相关部分，802.11 状态机、扫描、认证、关联、速率控制等交给内核 `mac80211` 子系统完成。
+
+> 当前状态：**项目初始化阶段，仅包含文档，驱动源码尚未实现。**
+> 后续所有实现与验证约定见 [Agent.md](./Agent.md)。
+
+---
+
+## 1. 目标与非目标
+
+### 目标
+
+- 提供原生 `mac80211` 驱动（SoftMAC 架构），注册标准 `ieee80211_ops`。
+- 支持 RTL8189FTV / RTL8188F SDIO 芯片的：
+  - SDIO 枚举、寄存器读写、中断处理；
+  - 固件加载与 8051 MCU 启动；
+  - MAC / BB（基带）/ RF（射频）初始化与校准；
+  - eFuse 读取与 MAC 地址、RF 类型、发射功率参数解析；
+  - 信道切换、发射功率设置、密钥配置；
+  - TX / RX 数据路径与 802.11 帧收发。
+- 在 OpenWrt `openwrt-25.12.7-cust` 分支（Linux 6.12.122 + mac80211 backports 6.18.67）上以 `insmod` / `rmmod` 方式快速迭代。
+- 最终支持 STA 与 AP 模式，并能通过 `iw`、`wpa_supplicant`、`hostapd` 正常工作。
+
+### 非目标（首期不做）
+
+- 不移植 Realtek 专有协议栈（`core/`、`os_dep/` 中的 MLME、WEXT、ioctl、MP 工具）。
+- 不追求厂商私有特性：BT 共存、WoWLAN、TDLS、MCC、厂商私有 ioctl / cfgvendor 等。
+- 不从零编写 802.11 管理帧处理逻辑，全部复用 `mac80211`。
+
+---
+
+## 2. 硬件与平台
+
+| 项目 | 值 |
+| --- | --- |
+| 开发板 | Xunlong Orange Pi Zero Plus |
+| SoC | Allwinner H5（`sun50i-h5`，ARM64 Cortex-A53） |
+| 无线芯片 | Realtek RTL8189FTV（与 RTL8188F / RTL8188FU 同代基带，802.11n 1T1R 2.4 GHz） |
+| 总线 | SDIO，4-bit，连接到 `mmc1` |
+| SDIO ID | `0x024c:0xF179`（厂商驱动中映射为 `RTL8188F`） |
+| 设备树节点 | `&mmc1` 下 `wifi@1`，`non-removable`，`vmmc-supply = <&reg_vcc3v3>` |
+| 调试网络 | 主机与开发板通过板载以太网（`&emac`，RGMII）网线直连；开发板运行 OpenWrt 25.12.7，LAN 口 IP `192.168.1.1`，可直接 `ssh root@192.168.1.1` 连接；串口 `uart0` 115200 8N1 可选 |
+| 目标系统 | OpenWrt 分支 `openwrt-25.12.7-cust`，Linux `6.12.122`，`sunxi/cortexa53`，profile `DEVICE_xunlong_orangepi-zero-plus` |
+
+设备树片段（OpenWrt 内核树中的 `sun50i-h5-orangepi-zero-plus.dts`）：
+
+```dts
+&mmc1 {
+	vmmc-supply = <&reg_vcc3v3>;
+	bus-width = <4>;
+	non-removable;
+	status = "okay";
+
+	rtl8189ftv: wifi@1 {
+		reg = <1>;
+	};
+};
+```
+
+板子上电后 `mmc1` 控制器会自动枚举 SDIO 设备；驱动以 `sdio_register_driver()` 注册后即可在 `probe()` 中拿到 function 1。
+
+---
+
+## 3. 驱动架构
+
+```text
+                 +-----------------------------+
+                 |          mac80211           |
+                 | scan / auth / assoc / rate  |
+                 +--------------+--------------+
+                                | ieee80211_ops
+                 +--------------v--------------+
+                 |    rtl8189ftv-mac80211      |
+                 |  +-----------------------+  |
+                 |  |  core: probe / start / |  |
+                 |  |  stop / config / key   |  |
+                 |  +-----------+-----------+  |
+                 |              |              |
+                 |  +-----------v-----------+  |
+                 |  | TX / RX descriptor    |  |
+                 |  | queue / SDIO datapath |  |
+                 |  +-----------+-----------+  |
+                 |              |              |
+                 |  +-----------v-----------+  |
+                 |  | HAL: fw / MAC / BB/RF |  |
+                 |  | efuse / power sequence|  |
+                 |  +-----------+-----------+  |
+                 +--------------+--------------+
+                                | SDIO CMD52 / CMD53
+                 +--------------v--------------+
+                 |      RTL8189FTV hardware     |
+                 +-----------------------------+
+```
+
+### 3.1 SDIO 访问模型
+
+RTL8188F 系列使用“伪地址”映射到 SDIO function 1 的不同设备 ID：
+
+| 伪地址前缀 | SDIO Device ID | 用途 |
+| --- | --- | --- |
+| `0x1025xxxx` | `SDIO_LOCAL_DEVICE_ID (0)` | SDIO 本地寄存器（如中断、电源控制） |
+| `0x1026xxxx` | `WLAN_IOREG_DEVICE_ID (8)` | WLAN MAC/BB/RF 寄存器 |
+| `0x1031xxxx` | `WLAN_TX_HIQ_DEVICE_ID` | 高优先级 TX FIFO |
+| `0x1032xxxx` | `WLAN_TX_MIQ_DEVICE_ID` | 中优先级 TX FIFO |
+| `0x1033xxxx` | `WLAN_TX_LOQ_DEVICE_ID` | 低优先级 TX FIFO |
+| `0x1034xxxx` | `WLAN_RX0FF_DEVICE_ID` | RX FIFO 读取 |
+
+地址转换后为 `(device_id << 13) | offset`。单个寄存器访问可用 CMD52，批量寄存器表/固件/数据包访问使用 CMD53。厂商实现见 `hal/rtl8188f/sdio/sdio_ops.c`（`_cvrt2ftaddr()`、`HalSdioGetCmdAddr8188FSdio()`、`sdio_read_port()`、`sdio_write_port()`）。
+
+### 3.2 数据路径
+
+- **TX**：`mac80211` 交付 `sk_buff` -> 预留并填充 **40 字节 TX descriptor**（`TXDESC_SIZE = 40`，偏移 `TXDESC_OFFSET = 40`）-> 按 AC 选择 HIQ/MIQ/LOQ -> CMD53 写入对应 TX FIFO。描述符位域见 `include/rtl8188f_xmit.h`。
+- **RX**：中断触发后从 RX0 FIFO 通过 CMD53 读取数据 -> 每条记录前有 **24 字节 RX status descriptor** -> 解析长度、速率、加密、PHY 状态等信息，剥离 descriptor 与 driver info 后通过 `ieee80211_rx_irqsafe()` 上交 `mac80211`。位域见 `include/rtl8188f_xmit.h` 中的 `RX_STATUS_DESC_*_8188F` 宏。
+- **中断与休眠**：SDIO 寄存器访问可能休眠，严禁在硬中断上下文中直接访问设备。使用线程化中断 / 工作队列处理 RX 与 TX 完成。
+
+### 3.3 硬件初始化顺序（厂商流程摘要）
+
+参考 `hal/rtl8188f/sdio/sdio_halinit.c:rtl8188fs_hal_init()` 与 `hal/rtl8188f/rtl8188f_hal_init.c`：
+
+1. SDIO 使能、设置 block size（512）、申请 IRQ。
+2. 执行上电序列 `HalPwrSeqCmdParsing(..., rtl8188F_power_on_flow)`。
+3. 下载固件 `rtl8188f_FirmwareDownload()`：
+   - 检查 `REG_MCUFWDL` / `0xa3` / `0xa0` 状态；
+   - 若 8051 正在运行 RAM code，先复位；
+   - `_FWDownloadEnable()` -> `_WriteFW()`（CMD53 IO 写）-> 轮询校验和 -> `_FWFreeToGo()`（等待 `MCUFWDL_RDY | WINTINI_RDY`）。
+4. eFuse 读取与解析（MAC 地址、RF 类型、功率校准、crystal cap 等）。
+5. MAC 初始化表、BB 初始化表（`array_mp_8188f_phy_reg`、`array_mp_8188f_agc_tab`）、RF 初始化表（`array_mp_8188f_radioa`）。
+6. 初始化 LLT 表、TX 队列边界/优先级/页分配。
+7. 使能中断，完成后开始收发。
+
+---
+
+## 4. 关键硬件参数速查
+
+| 参数 | 值 / 位置 |
+| --- | --- |
+| SDIO Vendor/Device ID | `0x024c:0xF179` |
+| SDIO block size | 512 |
+| TX descriptor 大小 | 40 字节（`include/rtw_xmit.h`） |
+| RX status descriptor 大小 | 24 字节（`include/rtl8188f_xmit.h`） |
+| RX DMA 缓冲 | `RX_DMA_SIZE_8188F = 0x4000`（16 KiB） |
+| TX/RX page size | TX 128 B，RX 8 B（`include/rtl8188f_hal.h`） |
+| eFuse 逻辑映射长度 | 512 字节（`EFUSE_MAP_LEN_8188F`） |
+| MAC 初始化表 | `hal/phydm/rtl8188f/halhwimg8188f_mac.c`：`array_mp_8188f_mac_reg` |
+| BB 初始化表 | `hal/phydm/rtl8188f/halhwimg8188f_bb.c`：`array_mp_8188f_phy_reg`、`array_mp_8188f_agc_tab` |
+| RF 初始化表 | `hal/phydm/rtl8188f/halhwimg8188f_rf.c`：`array_mp_8188f_radioa` |
+| 上电 / 下电序列 | `hal/rtl8188f/Hal8188FPwrSeq.c`、`include/Hal8188FPwrSeq.h` |
+| 信道切换/功率设置 | `hal/rtl8188f/rtl8188f_phycfg.c`：`phy_SwChnl8188F()`、`PHY_SetTxPowerLevel8188F()` |
+| 厂商驱动版本 | `v5.7.9_35795.20191128` |
+
+---
+
+## 5. 固件说明
+
+厂商驱动将固件以数组形式内嵌在 `../rtl8189ES_linux/hal/rtl8188f/hal8188f_fw.c`：
+
+| 数组 | 长度 | 说明 |
+| --- | --- | --- |
+| `array_mp_8188f_fw_nic` | 20306 字节 | NIC 正常固件（含 32 字节头，签名 `0x88F1`，版本 `0x000e`） |
+| `array_mp_8188f_fw_wowlan` | 24530 字节 | WoWLAN 固件 |
+| `array_mp_8188f_fw_ap` | 17630 字节 | AP WoWLAN 固件 |
+
+固件头结构定义在 `include/rtl8188f_hal.h`（`RT_8188F_FIRMWARE_HDR`）。下载前需判断 `(signature & 0xFFF0) == 0x88F0` 并去掉 32 字节头。
+
+上游 `linux-firmware` 中已有同系列固件：
+
+```text
+$HOME/projects/openwrt/build_dir/target-aarch64_cortex-a53_musl/linux-firmware-20261019/rtlwifi/rtl8188fufw.bin
+```
+
+注意：
+
+- 该文件为 21020 字节、版本 `0x0004`，与厂商内嵌固件（版本 `0x000e`，20306 字节）**不是同一版本**。
+- OpenWrt 当前配置中 `CONFIG_PACKAGE_rtl8188fu-firmware` 未启用。部署时需手动将固件拷贝到板子的 `/lib/firmware/rtlwifi/`，或在 OpenWrt 配置中打开该固件包。
+- 驱动建议使用 `request_firmware()` 加载固件；若上游固件与 SDIO 芯片存在兼容性问题，可从厂商数组导出二进制固件作为备选（例如 `rtl8189ftv_fw.bin`），并在文档中记录版本与来源。
+
+---
+
+## 6. 开发环境与编译
+
+### 6.1 本机实际路径
+
+> 文档中的 `$HOME` 指当前用户家目录。
+
+| 变量 | 路径 |
+| --- | --- |
+| OpenWrt 源码 | `$HOME/projects/openwrt`（分支 `openwrt-25.12.7-cust`，Linux `6.12.122`） |
+| 目标内核树 | `$HOME/projects/openwrt/build_dir/target-aarch64_cortex-a53_musl/linux-sunxi_cortexa53/linux-6.12.122` |
+| mac80211 backports | `$HOME/projects/openwrt/build_dir/target-aarch64_cortex-a53_musl/linux-sunxi_cortexa53/mac80211-regular/backports-6.18.67` |
+| mac80211 symvers | `$HOME/projects/openwrt/build_dir/target-aarch64_cortex-a53_musl/linux-sunxi_cortexa53/symvers/mac80211.symvers` |
+| staging 头文件 | `$HOME/projects/openwrt/staging_dir/target-aarch64_cortex-a53_musl/usr/include` |
+| 交叉工具链 | `$HOME/projects/openwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-14.3.0_musl/bin/aarch64-openwrt-linux-gcc` |
+| 厂商驱动源码 | `$HOME/projects/rtl8189fs/rtl8189ES_linux` |
+
+**重要**：OpenWrt 的 `mac80211` 来自 backports 6.18.67，**不是**内核 6.12 源码树里的 `net/mac80211`。外部模块必须使用 backports 的头文件编译，并通过 `KBUILD_EXTRA_SYMBOLS` 链接 `mac80211.symvers`，否则会出现 `Unknown symbol ieee80211_alloc_hw` 或 symbol version 不匹配。
+
+### 6.2 Out-of-Tree 编译约定
+
+不要为了改一行驱动重新编译整个 OpenWrt 固件。约定使用独立 `Makefile`，直接调用目标内核树编译 `.ko`：
+
+```sh
+OPENWRT=$HOME/projects/openwrt
+KDIR=$OPENWRT/build_dir/target-aarch64_cortex-a53_musl/linux-sunxi_cortexa53/linux-6.12.122
+STAGING=$OPENWRT/staging_dir/target-aarch64_cortex-a53_musl
+TOOLCHAIN=$OPENWRT/staging_dir/toolchain-aarch64_cortex-a53_gcc-14.3.0_musl/bin
+SYMVERS=$OPENWRT/build_dir/target-aarch64_cortex-a53_musl/linux-sunxi_cortexa53/symvers/mac80211.symvers
+
+make -C $KDIR \
+  ARCH=arm64 \
+  CROSS_COMPILE=$TOOLCHAIN/aarch64-openwrt-linux- \
+  M=$PWD \
+  NOSTDINC_FLAGS="-nostdinc -isystem $($TOOLCHAIN/aarch64-openwrt-linux-gcc -print-file-name=include) \
+    -I$STAGING/usr/include/mac80211-backport \
+    -I$STAGING/usr/include/mac80211-backport/uapi \
+    -I$STAGING/usr/include/mac80211 \
+    -I$STAGING/usr/include/mac80211/uapi \
+    -include backport/backport.h" \
+  KBUILD_EXTRA_SYMBOLS=$SYMVERS \
+  modules
+```
+
+等价的模块内 `Makefile`（供实现阶段参考）：
+
+```make
+obj-m += rtl8189ftv.o
+rtl8189ftv-y := main.o sdio.o fw.o mac.o phy.o efuse.o tx.o rx.o
+```
+
+`NOSTDINC_FLAGS` 与 `KBUILD_EXTRA_SYMBOLS` 的设置可直接类比 OpenWrt 的 `package/kernel/rtl8812au-ct/Makefile`。后续若集成进 OpenWrt，再增加 `KernelPackage` 定义即可，不影响本地秒级迭代。
+
+---
+
+## 7. 板上部署与测试
+
+开发板运行 OpenWrt 25.12.7，通过网线与主机直连，LAN 口 IP 为 `192.168.1.1`，可直接 SSH 登录：`ssh root@192.168.1.1`。
+
+以下上传命令在编译机执行：
+
+```sh
+# 1. 上传模块
+scp rtl8189ftv.ko root@192.168.1.1:/tmp/
+
+# 2. 如有需要上传固件（先在 OpenWrt 配置中启用 rtl8188fu-firmware 亦可）
+scp rtl8188fufw.bin root@192.168.1.1:/lib/firmware/rtlwifi/
+```
+
+在开发板上：
+
+```sh
+# 3. 确保厂商驱动未占用设备
+lsmod | grep 8189
+rmmod 8189fs 2>/dev/null || true
+
+# 4. 确认 mac80211 与 cfg80211 已加载
+lsmod | grep -E 'mac80211|cfg80211'
+# 如未加载（OpenWrt 已安装 kmod-mac80211 时通常自动加载）
+modprobe cfg80211
+modprobe mac80211
+
+# 5. 加载新驱动
+insmod /tmp/rtl8189ftv.ko
+dmesg | tail -80
+
+# 6. 验证无线设备
+iw dev
+iw phy
+ip link set wlan0 up
+iw dev wlan0 scan | head -50
+```
+
+基础功能验证建议：
+
+```sh
+# STA 模式（示例）
+wpa_passphrase "SSID" "password" > /tmp/wpa.conf
+wpa_supplicant -i wlan0 -c /tmp/wpa.conf -B
+udhcpc -i wlan0
+
+# AP 模式（示例）
+hostapd /etc/hostapd.conf
+```
+
+---
+
+## 8. 开发里程碑
+
+| 阶段 | 内容 | 验收标准 |
+| --- | --- | --- |
+| M0 | 文档、Out-of-Tree 构建脚本、模块骨架 | 空模块可交叉编译并在板上 `insmod` / `rmmod` |
+| M1 | SDIO probe、寄存器读写、芯片 ID 检测 | 读取芯片寄存器并打印正确值 |
+| M2 | 上电序列与固件下载 | MCU 启动成功，`WINTINI_RDY` 置位，无超时 |
+| M3 | eFuse 解析、MAC/BB/RF 初始化与校准 | 读出有效 MAC 地址、RF 类型；信道/功率可配置 |
+| M4 | RX 路径与中断处理 | 能收到管理帧并交给 mac80211（scan 有结果） |
+| M5 | TX 路径、STA 模式 | 能扫描、关联、DHCP 并传输数据 |
+| M6 | AP 模式、加密与稳定性 | hostapd 正常启动，客户端可关联并打流 |
+| M7 | 电源管理、性能与清理 | 吞吐稳定，卸载/重载无泄漏，`checkpatch` 通过 |
+
+---
+
+## 9. 参考源码
+
+### SDIO 与 mac80211 设计参考（外部）
+
+| 参考 | 路径 / 链接 | 参考价值 |
+| --- | --- | --- |
+| Linux 内核 `btmrvl_sdio.c` | `drivers/bluetooth/btmrvl_sdio.c`（本机内核树内）；<https://github.com/torvalds/linux/blob/master/drivers/bluetooth/btmrvl_sdio.c> | SDIO function probe、block size 设置、中断注册、寄存器访问封装、固件下载等 SDIO 驱动基本结构 |
+| SiliconLabs `linux-sdio-driver` | <https://github.com/SiliconLabs/linux-sdio-driver> | 精简的 Linux SDIO 驱动框架与总线访问范例，适合参考 probe/remove、收发缓冲与并发处理 |
+| OpenWrt `mt76` | `$HOME/projects/openwrt/package/kernel/mt76/`；<https://github.com/openwrt/mt76> | 成熟的 `mac80211` 无线驱动架构：固件/MCU 交互、队列与聚合、STA/AP 管理、SDIO 设备实现方式 |
+
+> 参考外部项目时只借鉴设计思路与接口组织方式，并遵守各自许可证；不要直接复制许可证不兼容的代码。
+
+### 内核主线参考（OpenWrt 内核树内）
+
+| 路径 | 参考价值 |
+| --- | --- |
+| `drivers/net/wireless/realtek/rtl8xxxu/8188f.c` | 8188F 芯片初始化表、RF 类型识别、信道切换、发射功率、crystal cap、spur calibration；但仅 USB 总线 |
+| `drivers/net/wireless/realtek/rtl8xxxu/core.c` | `mac80211` 驱动框架、eFuse、TX/RX 流程（USB 版） |
+| `drivers/net/wireless/realtek/rtlwifi/rtl8188ee/` | 8188E 系列 PHY/BB/RF 代码与寄存器表 |
+| `drivers/net/wireless/realtek/rtw88/sdio.c` | 主线 `mac80211` 驱动如何封装 SDIO 总线访问、中断、RX/TX 工作队列 |
+| `drivers/net/wireless/realtek/rtw88/rtw8821cs.c` | SDIO + mac80211 芯片驱动实现范例（含固件加载思路） |
+
+### 厂商驱动参考（只读，仅提取硬件操作）
+
+| 路径 | 提取内容 |
+| --- | --- |
+| `../rtl8189ES_linux/hal/rtl8188f/rtl8188f_hal_init.c` | 固件下载、LLT 初始化、MAC/BB/RF 配置入口 |
+| `../rtl8189ES_linux/hal/rtl8188f/sdio/sdio_ops.c` | SDIO 地址转换、CMD52/CMD53、RX FIFO 读取与中断 |
+| `../rtl8189ES_linux/hal/rtl8188f/sdio/sdio_halinit.c` | SDIO 上电/初始化完整流程 |
+| `../rtl8189ES_linux/hal/rtl8188f/rtl8188f_phycfg.c` | BB 配置、信道切换、功率设置 |
+| `../rtl8189ES_linux/hal/rtl8188f/Hal8188FPwrSeq.c` | 上下电寄存器序列 |
+| `../rtl8189ES_linux/hal/phydm/rtl8188f/` | MAC/BB/RF 初始化表（`halhwimg8188f_*`） |
+| `../rtl8189ES_linux/include/rtl8188f_xmit.h` | TX/RX 描述符位域定义 |
+| `../rtl8189ES_linux/include/rtl8188f_hal.h` | 芯片常量、固件头结构 |
+| `../rtl8189ES_linux/os_dep/linux/sdio_intf.c` | SDIO ID 表、probe 流程 |
+
+---
+
+## 10. 相关文档
+
+- [Agent.md](./Agent.md)：AI/开发者的实现约束、构建命令、验证清单与常见陷阱。
+- `docs/`：后续开发相关文档（设计说明、寄存器笔记、调试记录、测试报告、计划等）统一放在该目录下。
