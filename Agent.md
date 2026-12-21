@@ -14,7 +14,7 @@
 
 **只允许修改本仓库。** 除非用户明确要求，不要修改 `rtl8189ES_linux` 或 `openwrt` 中的任何文件。
 
-当前仓库处于初始化阶段，尚未有驱动源码。首次实现时按本文第 5 节顺序推进，不要跳过 M1/M2 直接调网络协议。
+当前状态：M0 已完成，仓库包含 `Makefile`、`Kbuild`、`.gitignore` 及按功能分目录的最小模块骨架（`core/rtl8189ftv_core.c`、`core/rtl8189ftv.h`、`transport/sdio/rtl8189ftv_sdio.c` 等），并已在实板验证 `insmod` / `rmmod`。下一步为 M1；后续按本文第 5 节顺序推进，不要跳过 M1/M2 直接调网络协议。
 
 ---
 
@@ -31,7 +31,7 @@
 | mac80211 来源 | OpenWrt backports **6.18.67**，路径 `$HOME/projects/openwrt/build_dir/target-aarch64_cortex-a53_musl/linux-sunxi_cortexa53/mac80211-regular/backports-6.18.67` |
 | mac80211 symvers | `$HOME/projects/openwrt/build_dir/target-aarch64_cortex-a53_musl/linux-sunxi_cortexa53/symvers/mac80211.symvers` |
 | staging 头文件 | `$HOME/projects/openwrt/staging_dir/target-aarch64_cortex-a53_musl/usr/include` |
-| 交叉工具链 | `$HOME/projects/openwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-14.3.0_musl/bin/aarch64-openwrt-linux-gcc`（GCC 14.3.0, musl） |
+| 交叉工具链 | `$HOME/projects/openwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-14.3.0_musl/bin/aarch64-openwrt-linux-musl-gcc`（GCC 14.3.0, musl） |
 | 板上系统 | OpenWrt 25.12.7 |
 | 网络与 SSH | 主机与开发板通过网线直连；开发板 LAN 口 IP `192.168.1.1`，可直接 `ssh root@192.168.1.1` 登录 |
 | 板上内核版本 | `6.12.122`，模块目录 `/lib/modules/6.12.122` |
@@ -41,7 +41,8 @@
 
 板级硬件事实：
 
-- SDIO 设备挂在 `&mmc1`，4-bit，`non-removable`，子节点 `wifi@1`（function 1）。
+- SDIO 设备挂在 `&mmc1`（控制器 `1c10000.mmc`），4-bit，`non-removable`，子节点 `wifi@1`（function 1）。
+- 板上实际枚举路径为 `/sys/bus/sdio/devices/mmc0:0001:1`（Linux host 编号，DT 节点 `mmc@1c10000/wifi@1`）。
 - SDIO ID：`0x024c:0xF179`，厂商驱动 `driver_data = RTL8188F`。
 - 供电 `reg_vcc3v3` 固定 3.3V，DTS 中没有独立的 WiFi reset/power GPIO。
 - 芯片为 802.11n 1T1R 2.4 GHz，与 RTL8188FU 同代基带，差别主要是 SDIO 接口。
@@ -64,6 +65,7 @@
    Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
    ```
 10. **开发文档位置**：后续所有开发相关文档（设计说明、寄存器笔记、调试记录、测试报告、计划等）统一放在 `docs/` 目录下；根目录仅保留 `README.md` 与 `Agent.md`。
+11. **源码按功能分目录**：驱动源码按 `core/`、`transport/sdio/`、`firmware/`、`platform/`、`wifi/mac80211/` 分层组织；新增代码放入对应功能目录，不要在仓库根目录堆放源文件。
 
 ---
 
@@ -164,24 +166,34 @@ SDIO 初始化参考 `os_dep/linux/sdio_intf.c`：`sdio_enable_func()`、`sdio_s
 
 ## 5. 推荐目录结构与实现顺序
 
-首次实现时可创建如下结构（可按实际调整，但要保持职责清晰）：
+M0 已创建基础骨架，后续按职责扩展为如下结构：
 
 ```text
 rtl8189ftv-mac80211/
 ├── Agent.md
 ├── README.md
-├── docs/                 # 后续开发相关文档统一放在此处
-├── Makefile              # 外部模块构建 + clean
+├── docs/                          # 开发相关文档
+├── Makefile                       # 外部模块构建 + clean
 ├── Kbuild
-├── rtl8189ftv.h          # 设备结构、寄存器常量、共享声明
-├── main.c                # sdio probe/remove、mac80211 注册、ieee80211_ops
-├── sdio.c                # SDIO 读写、地址转换、中断
-├── fw.c                  # 固件请求、下载、MCU ready
-├── mac.c                 # MAC 初始化、LLT、队列、CAM
-├── phy.c                 # BB/RF 初始化表、信道、功率、校准
-├── efuse.c               # eFuse 读取与解析
-├── tx.c                  # TX 描述符与发送
-└── rx.c                  # RX 中断/工作队列与描述符解析
+├── core/
+│   ├── rtl8189ftv.h               # 公共结构、常量、声明
+│   └── rtl8189ftv_core.c          # 模块入口与核心生命周期
+├── transport/
+│   └── sdio/
+│       ├── rtl8189ftv_sdio.h
+│       └── rtl8189ftv_sdio.c      # SDIO probe/remove、寄存器/FIFO、中断
+├── firmware/
+│   └── rtl8189ftv_fw.c            # 固件请求、下载、MCU ready
+├── platform/
+│   ├── rtl8189ftv_pwrseq.c        # 上下电序列
+│   ├── rtl8189ftv_efuse.c         # eFuse 读取与解析
+│   ├── rtl8189ftv_mac.c           # MAC 初始化、LLT、队列、CAM
+│   └── rtl8189ftv_phy.c           # BB/RF 初始化表、信道、功率、校准
+└── wifi/
+    └── mac80211/
+        ├── rtl8189ftv_ops.c       # ieee80211_ops
+        ├── rtl8189ftv_tx.c        # TX 描述符与发送
+        └── rtl8189ftv_rx.c        # RX 中断/工作队列与描述符解析
 ```
 
 实现顺序（每步先在板上验证再进入下一步）：
@@ -228,9 +240,9 @@ SYMVERS=$OPENWRT/build_dir/target-aarch64_cortex-a53_musl/linux-sunxi_cortexa53/
 
 make -C $KDIR \
   ARCH=arm64 \
-  CROSS_COMPILE=$TOOLCHAIN/aarch64-openwrt-linux- \
+  CROSS_COMPILE=$TOOLCHAIN/aarch64-openwrt-linux-musl- \
   M=$PWD \
-  NOSTDINC_FLAGS="-nostdinc -isystem $($TOOLCHAIN/aarch64-openwrt-linux-gcc -print-file-name=include) \
+  NOSTDINC_FLAGS="-nostdinc -isystem $($TOOLCHAIN/aarch64-openwrt-linux-musl-gcc -print-file-name=include) \
     -I$STAGING/usr/include/mac80211-backport \
     -I$STAGING/usr/include/mac80211-backport/uapi \
     -I$STAGING/usr/include/mac80211 \
@@ -252,7 +264,7 @@ make clean
 检查模块符号与 vermagic（构建机上）：
 
 ```sh
-$TOOLCHAIN/aarch64-openwrt-linux-objdump -h rtl8189ftv.ko | head
+$TOOLCHAIN/aarch64-openwrt-linux-musl-objdump -h rtl8189ftv.ko | head
 strings rtl8189ftv.ko | grep -E 'vermagic|depends'
 modinfo rtl8189ftv.ko 2>/dev/null || true
 ```
@@ -271,9 +283,10 @@ modinfo rtl8189ftv.ko 2>/dev/null || true
 
 ```sh
 # 开发板通过网线直连，LAN IP 为 192.168.1.1
-scp rtl8189ftv.ko root@192.168.1.1:/tmp/
+# OpenWrt Dropbear 通常没有 sftp-server，OpenSSH 9+ 需用 -O 走传统 scp 协议
+scp -O rtl8189ftv.ko root@192.168.1.1:/tmp/
 # 仅首次或更新固件时需要：
-scp rtl8188fufw.bin root@192.168.1.1:/lib/firmware/rtlwifi/
+scp -O rtl8188fufw.bin root@192.168.1.1:/lib/firmware/rtlwifi/
 ```
 
 ### 7.2 禁用旧驱动并加载

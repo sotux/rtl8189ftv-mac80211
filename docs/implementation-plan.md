@@ -1,0 +1,370 @@
+# rtl8189ftv-mac80211 实现计划
+
+本文档规划 RTL8189FTV（RTL8188F SDIO）原生 `mac80211` 驱动的实现路线。背景、硬件参数、构建环境和硬性约束见 [README.md](../README.md) 与 [Agent.md](../Agent.md)。
+
+当前状态：**M0 已完成并验证**（`Makefile`、`Kbuild`、`.gitignore` 及按功能分目录的 `core/`、`transport/sdio/` 最小骨架）——当前进入 M1。
+
+---
+
+## 1. 总体策略
+
+- 从最小可验证闭环开始，按里程碑逐层推进：构建骨架 -> SDIO 读写 -> 固件下载 -> 硬件初始化 -> RX -> TX -> STA/AP。
+- 只从 `../rtl8189ES_linux` 提取硬件寄存器表、上电序列、固件下载逻辑与 TX/RX 描述符位域，不移植其专有协议栈。
+- 协议层全部交给 `mac80211`；驱动专注于总线、固件、MAC/BB/RF、密钥、收发和电源。
+- 每个里程碑都必须在 Orange Pi Zero Plus 实板上验证，再进入下一阶段。
+- 开发文档统一放在 `docs/` 下。
+
+---
+
+## 2. 阶段划分
+
+### M0：构建骨架与模块框架（已完成）
+
+**目标**：能够以秒级速度编译出 `.ko`，在开发板上完成 `insmod` / `rmmod`，且不影响现有系统。
+
+**产出文件**
+
+- `Makefile`、`Kbuild`
+- `core/rtl8189ftv.h`：公共结构、常量与声明
+- `core/rtl8189ftv_core.c`：模块初始化/退出骨架
+- `transport/sdio/rtl8189ftv_sdio.c`、`transport/sdio/rtl8189ftv_sdio.h`：SDIO 驱动注册与 probe/remove 骨架
+
+**任务**
+
+1. 编写独立 `Makefile`，封装以下环境变量与 kbuild 参数，避免每次手敲长命令：
+   - `OPENWRT=$HOME/projects/openwrt`
+   - `KDIR=$OPENWRT/build_dir/target-aarch64_cortex-a53_musl/linux-sunxi_cortexa53/linux-6.12.122`
+   - `STAGING=$OPENWRT/staging_dir/target-aarch64_cortex-a53_musl`
+   - `TOOLCHAIN=$OPENWRT/staging_dir/toolchain-aarch64_cortex-a53_gcc-14.3.0_musl/bin`
+   - `SYMVERS=$OPENWRT/build_dir/target-aarch64_cortex-a53_musl/linux-sunxi_cortexa53/symvers/mac80211.symvers`
+2. 设置 `NOSTDINC_FLAGS`（包含 `mac80211-backport`、`mac80211` 与 `-include backport/backport.h`）和 `KBUILD_EXTRA_SYMBOLS=$SYMVERS`。
+3. 实现 `make`、`make clean`，确认构建产物只生成在项目目录内。
+4. 注册最简单的模块 init/exit，打印版本与驱动名称，不访问硬件。
+5. 在板上验证加载/卸载与模块依赖。
+
+**验收标准**
+
+- 构建机执行 `make` 成功生成 `rtl8189ftv.ko`。
+- `scp` 到 `root@192.168.1.1:/tmp/` 后，`insmod`、`rmmod` 成功。
+- `dmesg` 出现预期的探针日志，无 oops/WARN，无未知符号错误。
+- 确认模块 `vermagic` 与 6.12.122 一致。
+
+**风险与备注**
+
+- 若出现 `Unknown symbol ieee80211_alloc_hw`，检查 `KBUILD_EXTRA_SYMBOLS` 与 backports 头文件路径。
+- 本阶段不要开始写协议逻辑或大量寄存器操作。
+- OpenWrt Dropbear 通常没有 `sftp-server`，OpenSSH 9+ 上传需使用 `scp -O`。
+
+**验证记录（2026-12-21）**
+
+- 使用 `aarch64-openwrt-linux-musl-` 工具链与 `mac80211.symvers` 交叉编译成功，`vermagic=6.12.122 SMP mod_unload aarch64`。
+- 上传到 `root@192.168.1.1:/tmp/rtl8189ftv.ko` 后，板上识别到 `/sys/bus/sdio/devices/mmc0:0001:1`（`0x024c:0xf179`）。
+- 连续 5 次 `insmod` / `rmmod` 成功；`dmesg` 均显示 `rtl8189ftv: probe 024c:f179` 与 `rtl8189ftv: remove`，无 oops/WARN。
+
+---
+
+### M1：SDIO 枚举、寄存器读写与芯片识别
+
+**目标**：驱动成功绑定 `0x024c:0xF179`，能稳定读写芯片寄存器，并确认目标芯片为 8188F 系列。
+
+板上设备实际枚举为 `/sys/bus/sdio/devices/mmc0:0001:1`（DT 节点 `mmc@1c10000/wifi@1`，即 `&mmc1` 下的 `wifi@1`）。
+
+**产出文件**
+
+- `transport/sdio/rtl8189ftv_sdio.c`：SDIO 驱动注册、probe/remove、地址转换、寄存器访问、IRQ 占位
+- `core/rtl8189ftv.h`：设备结构体、SDIO 地址常量、寄存器常量
+
+**任务**
+
+1. 实现 `struct sdio_driver`，匹配 `SDIO_DEVICE(0x024c, 0xF179)`。
+2. 在 `probe()` 中依次：
+   - `sdio_claim_host(func)` / `sdio_release_host(func)`
+   - `sdio_enable_func(func)`
+   - `sdio_set_block_size(func, 512)`
+   - 设置 `drvdata`
+3. 实现伪地址转换函数，支持：
+   - `0x1025` 本地寄存器（`SDIO_LOCAL_DEVICE_ID`）
+   - `0x1026` WLAN 寄存器（`WLAN_IOREG_DEVICE_ID`）
+   - `0x1031`–`0x1033` TX HIQ/MIQ/LOQ FIFO
+   - `0x1034` RX0 FIFO
+4. 封装 `read8/16/32`、`write8/16/32`、`readN/writeN`，统一处理 CMD52/CMD53、错误码与日志。
+5. 参考厂商 `ReadAdapterInfo8188FS()` 读取芯片版本/ID 相关寄存器并打印。
+6. `remove()` 中完整释放资源，保证重复加载/卸载不失败。
+
+**验收标准**
+
+- `insmod` 后 `dmesg` 显示 SDIO 设备探测成功及正确芯片信息。
+- 连续 `rmmod`/`insmod` 5 次无资源泄漏或 probe 失败。
+- 寄存器读写返回稳定值，不出现超时或 `0xffffffff`。
+- 与厂商驱动相比，至少一组寄存器读回值一致。
+
+**风险与备注**
+
+- 必须确保厂商 `8189fs` 已卸载，否则 SDIO 设备会被旧驱动占用。
+- 访问寄存器需持有 `sdio_claim_host()`（除非确认使用无锁上下文），并避免在原子上下文调用。
+- 参考 SDIO 驱动结构：Linux `drivers/bluetooth/btmrvl_sdio.c`、SiliconLabs `linux-sdio-driver`。
+
+---
+
+### M2：上电序列与固件下载
+
+**目标**：完成芯片上电，成功下载 NIC 固件并确认 8051 MCU 启动就绪。
+
+**产出文件**
+
+- `firmware/rtl8189ftv_fw.c`：固件请求、头解析、下载、校验和轮询、MCU ready 检测
+- `platform/rtl8189ftv_pwrseq.c`：上电序列解析（或并入 `platform/rtl8189ftv_mac.c`）
+
+**任务**
+
+1. 从 `../rtl8189ES_linux/hal/rtl8188f/Hal8188FPwrSeq.c` 提取 SDIO 上电序列，参考 `hal/HalPwrSeqCmd.c` 实现精简解析器。
+2. 实现固件加载：
+   - 使用 `request_firmware()` 加载 `rtlwifi/rtl8188fufw.bin`；
+   - 检查 32 字节固件头，签名判断 `(signature & 0xFFF0) == 0x88F0`，跳过头部；
+   - 若文件不存在或版本不兼容，准备从厂商 `array_mp_8188f_fw_nic` 导出的备选固件方案。
+3. 参考 `rtl8188f_FirmwareDownload()` 实现下载流程：
+   - 检查/复位 8051（`REG_MCUFWDL`、`RAM_DL_SEL`）；
+   - `_FWDownloadEnable(TRUE)`；
+   - CMD53 IO 写入固件；
+   - 轮询 `FWDL_ChkSum_rpt` 校验结果；
+   - `_FWFreeToGo()` 等待 `MCUFWDL_RDY | WINTINI_RDY`；
+   - 关闭下载模式。
+4. 为每一步增加明确日志与超时时间，失败时打印阶段和关键寄存器值。
+5. 测试上游固件与厂商固件（如需要）在实板上的差异。
+
+**验收标准**
+
+- `dmesg` 显示固件版本、下载成功和 `WINTINI_RDY` 就绪。
+- 重启/重载驱动多次，下载流程稳定成功，无校验和错误。
+- 若固件文件缺失，驱动返回清晰错误而不是崩溃。
+
+**风险与备注**
+
+- 厂商内嵌固件为 v0x000e（20306 字节），上游 `rtl8188fufw.bin` 为 v0x0004（21020 字节），必须实板验证兼容性。
+- OpenWrt 默认未安装 `rtl8188fu-firmware`，测试前需手动放到板子 `/lib/firmware/rtlwifi/`。
+- 固件下载依赖 SDIO CMD53 批量写，确认 block 边界与长度对齐处理正确。
+
+---
+
+### M3：eFuse、MAC/BB/RF 初始化与信道/功率
+
+**目标**：完成芯片初始化，读出有效 MAC 地址与 RF 配置，注册 `ieee80211_hw` 并通过 `iw phy` 展示正确的 2.4 GHz 能力。
+
+**产出文件**
+
+- `platform/rtl8189ftv_efuse.c`
+- `platform/rtl8189ftv_phy.c`
+- `platform/rtl8189ftv_mac.c`
+- `wifi/mac80211/rtl8189ftv_ops.c` 中的 `ieee80211_ops` 基础实现
+
+**任务**
+
+1. 实现 eFuse 读取：
+   - 参考厂商 eFuse 物理读流程与 `EFUSE_MAP_LEN_8188F = 512`；
+   - 解析 MAC 地址、RF 类型、crystal cap、TX 功率参数；
+   - 对无效 MAC 地址做兜底处理并记录警告。
+2. 移植初始化表（优先参考内核 `rtl8xxxu/8188f.c` 的精简表，必要时对比厂商表）：
+   - MAC：`array_mp_8188f_mac_reg`
+   - BB：`array_mp_8188f_phy_reg`、`array_mp_8188f_agc_tab`
+   - RF：`array_mp_8188f_radioa`
+3. 初始化 LLT 表、TX/RX 队列边界、优先级与页分配（参考 `rtl8188f_InitLLTTable()`、`_InitTxBufferBoundary()`、`_InitQueuePriority()`）。
+4. 实现信道切换与功率设置：
+   - 参考 `phy_SwChnl8188F()`、`PHY_SetTxPowerLevel8188F()`；
+   - 实现 2400/2440/2480 MHz spur calibration；
+   - 实现 LC 校准与 crystal cap 设置。
+5. 注册 `ieee80211_hw`：
+   - 设置 2.4 GHz 频段与信道列表；
+   - 设置 802.11n HT 1T1R 能力；
+   - 设置 `wiphy->interface_modes`（先支持 STA，后续增加 AP）；
+   - 设置 feature flags（信号 dBm、软件加密等，按实际能力逐项确认）。
+6. 实现 `start` / `stop` / `config` 回调，其中 `config` 负责信道切换。
+
+**验收标准**
+
+- `iw phy` 显示正确的 2.4 GHz 信道、HT 能力与接口模式。
+- `dmesg` 打印出正确的 MAC 地址与 RF 类型。
+- 切换信道 1/6/11 时寄存器写入与读回值符合预期。
+- `rmmod` 后无资源遗留。
+
+**风险与备注**
+
+- 不要同时盲抄厂商与 `rtl8xxxu` 的表；以 8188F SDIO 实板验证为准。
+- eFuse 读取失败时不要硬编码正式 MAC，仅记录警告并提供随机 MAC 兜底。
+- 校准流程耗时与稳定性需实板观察，避免在原子上下文执行。
+
+---
+
+### M4：RX 路径与扫描
+
+**目标**：接收管理帧并上交 `mac80211`，使 `iw dev wlan0 scan` 能列出周边 AP。
+
+**产出文件**
+
+- `wifi/mac80211/rtl8189ftv_rx.c`
+- `wifi/mac80211/rtl8189ftv_ops.c` 中 `configure_filter` / `sw_scan_start` / `sw_scan_complete` 等回调
+
+**任务**
+
+1. 实现 SDIO 中断注册（`sdio_claim_irq` 或线程化 IRQ），使用工作队列处理 RX/TX 完成，避免在硬中断访问 SDIO。
+2. 实现 RX FIFO 读取：
+   - 通过 `WLAN_RX0FF_DEVICE_ID` 读取；
+   - 处理 4 字节长度对齐（`RND4`）；
+   - 支持 16 KiB RX DMA 缓冲（`RX_DMA_SIZE_8188F`）。
+3. 解析 24 字节 RX status descriptor：
+   - `PKT_LEN`、`DRVINFO_SIZE`、`RX_RATE`、`BW`、加密/CRC 状态等；
+   - 剥离 descriptor 与 driver info；
+   - 对 C2H 事件单独处理，不上交 `mac80211`。
+4. 提交合法帧：`ieee80211_rx_irqsafe()`（或合适上下文下的 `ieee80211_rx`）。
+5. 实现 RX 过滤与 `sw_scan_start` / `sw_scan_complete`，先支持被动/主动扫描。
+6. 增加可开关的调试打印（避免刷屏）：记录收到的帧长度、类型、速率与校验状态。
+
+**验收标准**
+
+- `iw dev wlan0 scan` 能稳定发现周边 2.4 GHz AP。
+- 扫描多次无中断风暴、超时或内核 WARN。
+- 抓取到 Beacon/Probe Response 后能正确解析并上报。
+- 中断屏蔽/恢复逻辑正确，`rmmod` 时无 IRQ 残留。
+
+**风险与备注**
+
+- 描述符为小端位域，注意字节序和结构对齐。
+- 固件可能上报 C2H 事件，必须与普通数据帧区分。
+- 不在硬中断上下文中做 `sdio_read` 或 `ieee80211_rx` 重活。
+
+---
+
+### M5：TX 路径与 STA 模式
+
+**目标**：支持扫描、关联、DHCP 和数据收发，完成 STA 模式基本功能。
+
+**产出文件**
+
+- `wifi/mac80211/rtl8189ftv_tx.c`
+- `wifi/mac80211/rtl8189ftv_ops.c` 中 `tx` / `add_interface` / `remove_interface` / `sta_add` / `sta_remove` / `bss_info_changed` 等回调
+
+**任务**
+
+1. 实现 40 字节 TX descriptor 填充，参考 `include/rtl8188f_xmit.h`：
+   - `PKT_SIZE`、`OFFSET`、`FIRST_SEG`、`LAST_SEG`、`OWN`；
+   - `MACID`、`QUEUE_SEL`、`RATE_ID`、`SEC_TYPE`、`PKT_OFFSET`；
+   - 首期保持聚合与高级选项为安全默认值。
+2. 实现队列映射与流控：
+   - AC 到 HIQ/MIQ/LOQ 的映射；
+   - 发送队列满/完成时触发 `ieee80211_stop_queues` / `ieee80211_wake_queues`；
+   - 正确处理 TX report / 发送完成，避免队列永久停止。
+3. 实现接口与 STA 管理：
+   - `add_interface` / `remove_interface`：记录 STA/AP 类型、BSSID/MACID；
+   - `sta_add` / `sta_remove` / `sta_state`：分配与释放 MACID、CAM 项；
+   - `bss_info_changed`：关联状态、基本速率、Beacon 相关配置。
+4. 实现 `set_key` / `set_default_key` 或先验证软件加密路径，确保 WPA2 关联可用。
+5. 在板上验证 `wpa_supplicant` 扫描、关联、DHCP、ping、iperf3。
+6. 记录 TX/RX 统计与常见错误（发送超时、队列卡死、无效描述符等）。
+
+**验收标准**
+
+- `wpa_supplicant` 能扫描并关联 WPA2 网络。
+- `udhcpc` 获取 IP，能 ping 通网关与外网。
+- `iperf3` 基本吞吐可用，无严重丢包或队列卡死。
+- `rmmod` 时接口、队列和中断资源完整释放。
+
+**风险与备注**
+
+- 首期不启用 AMPDU/AMSDU，先保证单帧正确性。
+- 若密钥配置未完成，需明确使用软件加密路径并验证与 `mac80211` 行为一致。
+- TX 描述符大小是 40 字节，不要误用其他芯片布局。
+
+---
+
+### M6：AP 模式与加密
+
+**目标**：支持 AP 模式，`hostapd` 能启动，客户端能关联并进行数据通信。
+
+**任务**
+
+1. 扩展接口模式支持 AP（`NL80211_IFTYPE_AP`）。
+2. 实现 Beacon 模板配置、DTIM、基本速率与 `bss_info_changed` 中的 AP 相关状态。
+3. 完成 CAM 密钥配置（`set_key` / `set_default_key`）并验证 CCMP/TKIP 等常用加密。
+4. 实现 AP 模式下的 STA 管理与多客户端场景。
+5. 在板上用 `hostapd` 启动热点，使用手机/另一台 Linux 主机连接并测试 DHCP、ping、iperf3。
+6. 对比 STA 与 AP 模式的稳定性和吞吐。
+
+**验收标准**
+
+- `hostapd` 启动无错误，`iw dev` 显示 AP 接口。
+- 客户端能完成扫描、认证、关联、DHCP 与数据通信。
+- 多客户端并发（至少 2 个）稳定，无 CAM 冲突与队列异常。
+- `dmesg` 无异常警告。
+
+**风险与备注**
+
+- AP 模式对 Beacon/时间同步和 MACID/CAM 管理更敏感，需重点验证。
+- 首期可限制能力集（如不启用 11n 聚合）以保证稳定性。
+
+---
+
+### M7：稳定性、性能与清理
+
+**目标**：使驱动达到可长期运行和可维护状态。
+
+**任务**
+
+1. 连续扫描、STA 连接、AP 承载、长时间 iperf3 压力测试。
+2. 反复 `insmod`/`rmmod` 至少 10 次，检查内存、IRQ、工作队列与 skb 泄漏。
+3. 运行内核 `checkpatch.pl`（如可用），清理代码风格问题与编译 warning。
+4. 检查并完善 `README.md`、`Agent.md` 与 `docs/` 下文档。
+5. 评估后续优化项：
+   - AMPDU/AMSDU；
+   - 硬件加密卸载；
+   - 省电模式；
+   - LED 与电源管理。
+
+**验收标准**
+
+- 长稳压测无 oops/WARN/内存泄漏。
+- 吞吐达到 802.11n 1T1R 2.4 GHz 的合理水平（以实板环境为准）。
+- 驱动代码可稳定编译，无新增 warning。
+- 文档与实际实现、构建命令保持一致。
+
+---
+
+## 3. 测试矩阵
+
+| 场景 | 工具 / 方法 | 通过标准 |
+| --- | --- | --- |
+| 模块加载/卸载 | `insmod` / `rmmod` / `dmesg` | 无报错、无泄漏、可重复 |
+| SDIO 枚举 | `dmesg`、`/sys/bus/sdio/devices` | 匹配 `024c:f179`，probe 成功 |
+| 寄存器访问 | 驱动调试日志 / 厂商驱动对比 | 读回值稳定一致 |
+| 固件下载 | `dmesg` 阶段日志 | 校验通过，`WINTINI_RDY` 置位 |
+| 无线能力 | `iw phy`、`iw dev` | 2.4 GHz 信道与 HT 能力正确 |
+| 扫描 | `iw dev wlan0 scan` | 能发现周边 AP |
+| STA 连接 | `wpa_supplicant`、`udhcpc`、`ping` | 关联、IP、连通性正常 |
+| STA 吞吐 | `iperf3` | 稳定传输，无队列卡死 |
+| AP 模式 | `hostapd` + 客户端 | 启动、关联、转发正常 |
+| 稳定性 | 长稳压测 + 重复加载 | 无 oops/WARN/泄漏 |
+
+---
+
+## 4. 调试约定
+
+- 统一使用 `pr_info` / `pr_err` / `netdev_dbg` 或驱动内可开关的调试宏，避免无节制 `printk` 刷屏。
+- 关键阶段日志应包含：阶段名、寄存器值、返回值、耗时。
+- 每个里程碑完成后在 `docs/` 下补充对应笔记（寄存器笔记、问题记录、测试结果），不放在仓库根目录。
+- 在板上调试时优先使用：
+  - `ssh root@192.168.1.1`
+  - `dmesg -w` 或 `dmesg | tail -100`
+  - `iw dev` / `iw phy`
+  - `lsmod`、`rmmod`、`insmod`
+
+---
+
+## 5. 提交与协作约定
+
+- 小步提交：每个里程碑或独立修复单独 commit。
+- 提交信息说明动机、修改内容和验证结果。
+- 按 [Agent.md](../Agent.md) 要求，commit 信息末尾添加：
+
+  ```text
+  Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+  ```
+
+- 不提交 `.ko`、`.o`、`.cmd`、临时日志等构建产物。

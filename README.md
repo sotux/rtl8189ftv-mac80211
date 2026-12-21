@@ -4,8 +4,8 @@
 
 本项目的目标是用一个可独立编译、可热加载的 Out-of-Tree 内核模块，替换 Realtek 专有驱动 `rtl8189fs`（源码位于 [`../rtl8189ES_linux`](../rtl8189ES_linux)）。驱动只负责硬件相关部分，802.11 状态机、扫描、认证、关联、速率控制等交给内核 `mac80211` 子系统完成。
 
-> 当前状态：**项目初始化阶段，仅包含文档，驱动源码尚未实现。**
-> 后续所有实现与验证约定见 [Agent.md](./Agent.md)。
+> 当前状态：**M0 已完成**——已建立 Out-of-Tree 构建骨架与最小 SDIO 驱动模块（`core/rtl8189ftv_core.c`、`core/rtl8189ftv.h`、`transport/sdio/rtl8189ftv_sdio.c` 等），并已在 Orange Pi Zero Plus（OpenWrt 25.12.7 / Linux 6.12.122）上通过 `insmod` / `rmmod` 验证。下一步为 M1（SDIO 寄存器读写与芯片识别）。
+> 后续所有实现与验证约定见 [Agent.md](./Agent.md)，详细计划见 [docs/implementation-plan.md](./docs/implementation-plan.md)。
 
 ---
 
@@ -41,7 +41,7 @@
 | 无线芯片 | Realtek RTL8189FTV（与 RTL8188F / RTL8188FU 同代基带，802.11n 1T1R 2.4 GHz） |
 | 总线 | SDIO，4-bit，连接到 `mmc1` |
 | SDIO ID | `0x024c:0xF179`（厂商驱动中映射为 `RTL8188F`） |
-| 设备树节点 | `&mmc1` 下 `wifi@1`，`non-removable`，`vmmc-supply = <&reg_vcc3v3>` |
+| 设备树节点 | `&mmc1`（控制器 `1c10000.mmc`）下 `wifi@1`，`non-removable`，`vmmc-supply = <&reg_vcc3v3>`；Linux 上实际枚举为 `/sys/bus/sdio/devices/mmc0:0001:1` |
 | 调试网络 | 主机与开发板通过板载以太网（`&emac`，RGMII）网线直连；开发板运行 OpenWrt 25.12.7，LAN 口 IP `192.168.1.1`，可直接 `ssh root@192.168.1.1` 连接；串口 `uart0` 115200 8N1 可选 |
 | 目标系统 | OpenWrt 分支 `openwrt-25.12.7-cust`，Linux `6.12.122`，`sunxi/cortexa53`，profile `DEVICE_xunlong_orangepi-zero-plus` |
 
@@ -131,6 +131,38 @@ RTL8188F 系列使用“伪地址”映射到 SDIO function 1 的不同设备 ID
 6. 初始化 LLT 表、TX 队列边界/优先级/页分配。
 7. 使能中断，完成后开始收发。
 
+### 3.4 源码目录结构
+
+源码按功能分层组织（参考 `aml_bt_modern` 的 `core / transport / firmware / platform` 分层方式）：
+
+```text
+rtl8189ftv-mac80211/
+├── core/
+│   ├── rtl8189ftv.h          # 公共结构、常量、声明
+│   └── rtl8189ftv_core.c     # 模块入口与核心生命周期
+├── transport/
+│   └── sdio/
+│       ├── rtl8189ftv_sdio.h
+│       └── rtl8189ftv_sdio.c # SDIO probe/remove、寄存器/FIFO、中断
+├── firmware/
+│   └── rtl8189ftv_fw.c       # 固件请求、下载、MCU ready（M2）
+├── platform/
+│   ├── rtl8189ftv_pwrseq.c   # 上下电序列（M2）
+│   ├── rtl8189ftv_efuse.c    # eFuse 读取（M3）
+│   ├── rtl8189ftv_mac.c      # MAC 初始化、LLT、队列、CAM（M3）
+│   └── rtl8189ftv_phy.c      # BB/RF、信道、功率、校准（M3）
+├── wifi/
+│   └── mac80211/
+│       ├── rtl8189ftv_ops.c  # ieee80211_ops（M3–M6）
+│       ├── rtl8189ftv_tx.c   # TX 描述符与发送（M5）
+│       └── rtl8189ftv_rx.c   # RX 中断/工作队列与解析（M4）
+├── docs/
+├── Makefile
+├── Kbuild
+├── Agent.md
+└── README.md
+```
+
 ---
 
 ## 4. 关键硬件参数速查
@@ -192,14 +224,21 @@ $HOME/projects/openwrt/build_dir/target-aarch64_cortex-a53_musl/linux-firmware-2
 | mac80211 backports | `$HOME/projects/openwrt/build_dir/target-aarch64_cortex-a53_musl/linux-sunxi_cortexa53/mac80211-regular/backports-6.18.67` |
 | mac80211 symvers | `$HOME/projects/openwrt/build_dir/target-aarch64_cortex-a53_musl/linux-sunxi_cortexa53/symvers/mac80211.symvers` |
 | staging 头文件 | `$HOME/projects/openwrt/staging_dir/target-aarch64_cortex-a53_musl/usr/include` |
-| 交叉工具链 | `$HOME/projects/openwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-14.3.0_musl/bin/aarch64-openwrt-linux-gcc` |
+| 交叉工具链 | `$HOME/projects/openwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-14.3.0_musl/bin/aarch64-openwrt-linux-musl-gcc` |
 | 厂商驱动源码 | `$HOME/projects/rtl8189fs/rtl8189ES_linux` |
 
 **重要**：OpenWrt 的 `mac80211` 来自 backports 6.18.67，**不是**内核 6.12 源码树里的 `net/mac80211`。外部模块必须使用 backports 的头文件编译，并通过 `KBUILD_EXTRA_SYMBOLS` 链接 `mac80211.symvers`，否则会出现 `Unknown symbol ieee80211_alloc_hw` 或 symbol version 不匹配。
 
 ### 6.2 Out-of-Tree 编译约定
 
-不要为了改一行驱动重新编译整个 OpenWrt 固件。约定使用独立 `Makefile`，直接调用目标内核树编译 `.ko`：
+不要为了改一行驱动重新编译整个 OpenWrt 固件。项目根目录的 `Makefile` 已封装目标内核树与 backports 参数，日常直接执行：
+
+```sh
+make          # 编译生成 rtl8189ftv.ko
+make clean    # 清理构建产物
+```
+
+`Makefile` 内部等价于以下 kbuild 调用（可覆盖 `OPENWRT`、`KDIR`、`STAGING`、`TOOLCHAIN`、`SYMVERS` 等变量）：
 
 ```sh
 OPENWRT=$HOME/projects/openwrt
@@ -210,9 +249,9 @@ SYMVERS=$OPENWRT/build_dir/target-aarch64_cortex-a53_musl/linux-sunxi_cortexa53/
 
 make -C $KDIR \
   ARCH=arm64 \
-  CROSS_COMPILE=$TOOLCHAIN/aarch64-openwrt-linux- \
+  CROSS_COMPILE=$TOOLCHAIN/aarch64-openwrt-linux-musl- \
   M=$PWD \
-  NOSTDINC_FLAGS="-nostdinc -isystem $($TOOLCHAIN/aarch64-openwrt-linux-gcc -print-file-name=include) \
+  NOSTDINC_FLAGS="-nostdinc -isystem $($TOOLCHAIN/aarch64-openwrt-linux-musl-gcc -print-file-name=include) \
     -I$STAGING/usr/include/mac80211-backport \
     -I$STAGING/usr/include/mac80211-backport/uapi \
     -I$STAGING/usr/include/mac80211 \
@@ -222,11 +261,14 @@ make -C $KDIR \
   modules
 ```
 
-等价的模块内 `Makefile`（供实现阶段参考）：
+当前 `Kbuild`（后续随功能目录增加对象文件）：
 
 ```make
-obj-m += rtl8189ftv.o
-rtl8189ftv-y := main.o sdio.o fw.o mac.o phy.o efuse.o tx.o rx.o
+ccflags-y += -I$(src)/core -I$(src)/transport/sdio
+
+obj-m := rtl8189ftv.o
+rtl8189ftv-y := core/rtl8189ftv_core.o \
+		transport/sdio/rtl8189ftv_sdio.o
 ```
 
 `NOSTDINC_FLAGS` 与 `KBUILD_EXTRA_SYMBOLS` 的设置可直接类比 OpenWrt 的 `package/kernel/rtl8812au-ct/Makefile`。后续若集成进 OpenWrt，再增加 `KernelPackage` 定义即可，不影响本地秒级迭代。
@@ -237,14 +279,14 @@ rtl8189ftv-y := main.o sdio.o fw.o mac.o phy.o efuse.o tx.o rx.o
 
 开发板运行 OpenWrt 25.12.7，通过网线与主机直连，LAN 口 IP 为 `192.168.1.1`，可直接 SSH 登录：`ssh root@192.168.1.1`。
 
-以下上传命令在编译机执行：
+以下上传命令在编译机执行（OpenWrt Dropbear 通常没有 `sftp-server`，OpenSSH 9+ 需使用 `scp -O` 走传统协议）：
 
 ```sh
 # 1. 上传模块
-scp rtl8189ftv.ko root@192.168.1.1:/tmp/
+scp -O rtl8189ftv.ko root@192.168.1.1:/tmp/
 
 # 2. 如有需要上传固件（先在 OpenWrt 配置中启用 rtl8188fu-firmware 亦可）
-scp rtl8188fufw.bin root@192.168.1.1:/lib/firmware/rtlwifi/
+scp -O rtl8188fufw.bin root@192.168.1.1:/lib/firmware/rtlwifi/
 ```
 
 在开发板上：
@@ -287,16 +329,16 @@ hostapd /etc/hostapd.conf
 
 ## 8. 开发里程碑
 
-| 阶段 | 内容 | 验收标准 |
-| --- | --- | --- |
-| M0 | 文档、Out-of-Tree 构建脚本、模块骨架 | 空模块可交叉编译并在板上 `insmod` / `rmmod` |
-| M1 | SDIO probe、寄存器读写、芯片 ID 检测 | 读取芯片寄存器并打印正确值 |
-| M2 | 上电序列与固件下载 | MCU 启动成功，`WINTINI_RDY` 置位，无超时 |
-| M3 | eFuse 解析、MAC/BB/RF 初始化与校准 | 读出有效 MAC 地址、RF 类型；信道/功率可配置 |
-| M4 | RX 路径与中断处理 | 能收到管理帧并交给 mac80211（scan 有结果） |
-| M5 | TX 路径、STA 模式 | 能扫描、关联、DHCP 并传输数据 |
-| M6 | AP 模式、加密与稳定性 | hostapd 正常启动，客户端可关联并打流 |
-| M7 | 电源管理、性能与清理 | 吞吐稳定，卸载/重载无泄漏，`checkpatch` 通过 |
+| 阶段 | 状态 | 内容 | 验收标准 |
+| --- | --- | --- | --- |
+| M0 | 已完成 | 文档、Out-of-Tree 构建脚本、模块骨架 | 空模块可交叉编译并在板上 `insmod` / `rmmod` |
+| M1 | 待开始 | SDIO probe、寄存器读写、芯片 ID 检测 | 读取芯片寄存器并打印正确值 |
+| M2 | 待开始 | 上电序列与固件下载 | MCU 启动成功，`WINTINI_RDY` 置位，无超时 |
+| M3 | 待开始 | eFuse 解析、MAC/BB/RF 初始化与校准 | 读出有效 MAC 地址、RF 类型；信道/功率可配置 |
+| M4 | 待开始 | RX 路径与中断处理 | 能收到管理帧并交给 mac80211（scan 有结果） |
+| M5 | 待开始 | TX 路径、STA 模式 | 能扫描、关联、DHCP 并传输数据 |
+| M6 | 待开始 | AP 模式、加密与稳定性 | hostapd 正常启动，客户端可关联并打流 |
+| M7 | 待开始 | 电源管理、性能与清理 | 吞吐稳定，卸载/重载无泄漏，`checkpatch` 通过 |
 
 ---
 
@@ -341,4 +383,5 @@ hostapd /etc/hostapd.conf
 ## 10. 相关文档
 
 - [Agent.md](./Agent.md)：AI/开发者的实现约束、构建命令、验证清单与常见陷阱。
+- [实现计划](./docs/implementation-plan.md)：分阶段实现路线、测试矩阵与验收标准。
 - `docs/`：后续开发相关文档（设计说明、寄存器笔记、调试记录、测试报告、计划等）统一放在该目录下。
