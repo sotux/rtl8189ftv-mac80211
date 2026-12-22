@@ -17,6 +17,7 @@
 #include "rtl8189ftv_phy.h"
 #include "rtl8189ftv_rx.h"
 #include "rtl8189ftv_tx.h"
+#include "rtl8189ftv_crypto.h"
 #include "rtl8189ftv_ops.h"
 
 #define RTL8189FTV_SDIO_LOCAL_DEVICE_ID	0
@@ -647,10 +648,16 @@ static int rtl8189ftv_probe(struct sdio_func *func,
 		goto err_rx_cleanup;
 	}
 
+	ret = rtl8189ftv_crypto_init(rtl);
+	if (ret) {
+		dev_err(&func->dev, "crypto init failed: %d\n", ret);
+		goto err_tx_cleanup;
+	}
+
 	ret = rtl8189ftv_wifi_register(rtl);
 	if (ret) {
 		dev_err(&func->dev, "mac80211 registration failed: %d\n", ret);
-		goto err_tx_cleanup;
+		goto err_crypto_cleanup;
 	}
 
 	sdio_set_drvdata(func, rtl);
@@ -659,6 +666,8 @@ static int rtl8189ftv_probe(struct sdio_func *func,
 
 	return 0;
 
+err_crypto_cleanup:
+	rtl8189ftv_crypto_cleanup(rtl);
 err_tx_cleanup:
 	rtl8189ftv_tx_cleanup(rtl);
 err_rx_cleanup:
@@ -689,6 +698,7 @@ static void rtl8189ftv_remove(struct sdio_func *func)
 	if (rtl) {
 		hw = rtl->hw;
 		rtl8189ftv_wifi_unregister(rtl);
+		rtl8189ftv_crypto_cleanup(rtl);
 		rtl8189ftv_tx_cleanup(rtl);
 		rtl8189ftv_rx_cleanup(rtl);
 		rtl8189ftv_power_off(rtl);

@@ -10,4 +10,5 @@ rtl8189ftv-y := core/rtl8189ftv_core.o \
 		platform/rtl8189ftv_phy.o \
 		wifi/mac80211/rtl8189ftv_ops.o \
 		wifi/mac80211/rtl8189ftv_rx.o \
-		wifi/mac80211/rtl8189ftv_tx.o
+		wifi/mac80211/rtl8189ftv_tx.o \
+		wifi/mac80211/rtl8189ftv_crypto.o

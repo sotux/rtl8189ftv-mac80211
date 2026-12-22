@@ -2,6 +2,7 @@
 #ifndef _RTL8189FTV_H
 #define _RTL8189FTV_H
 
+#include <linux/bitmap.h>
 #include <linux/bits.h>
 #include <linux/device.h>
 #include <linux/if_ether.h>
@@ -73,6 +74,7 @@ struct ieee80211_vif;
 #define RTL8189FTV_DEBUG_RX		BIT(0)
 #define RTL8189FTV_DEBUG_IRQ		BIT(1)
 #define RTL8189FTV_DEBUG_TX		BIT(2)
+#define RTL8189FTV_CAM_ENTRIES		16
 
 extern unsigned int rtl8189ftv_debug;
 
@@ -101,6 +103,7 @@ struct rtl8189ftv_dev {
 	unsigned long rx_errors;
 	struct sk_buff_head tx_pending;
 	struct delayed_work tx_work;
+	struct delayed_work beacon_work;
 	struct mutex h2c_mutex;
 	u8 *tx_buf;
 	size_t tx_buf_len;
@@ -114,6 +117,9 @@ struct rtl8189ftv_dev {
 	bool associated;
 	bool ht_associated;
 	u16 macid_map;
+	DECLARE_BITMAP(cam_map, RTL8189FTV_CAM_ENTRIES);
+	struct mutex cam_mutex;
+	u8 bmc_key_idx;
 	u8 bssid[ETH_ALEN];
 	u8 slot_time;
 	u32 rts_threshold;

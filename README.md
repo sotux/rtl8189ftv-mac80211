@@ -4,7 +4,7 @@
 
 本项目的目标是用一个可独立编译、可热加载的 Out-of-Tree 内核模块，替换 Realtek 专有驱动 `rtl8189fs`（源码位于 [`../rtl8189ES_linux`](../rtl8189ES_linux)）。驱动只负责硬件相关部分，802.11 状态机、扫描、认证、关联、速率控制等交给内核 `mac80211` 子系统完成。
 
-> 当前状态：**M5 已完成**——在 M4 RX 路径与扫描基础上实现了 40 字节 TX descriptor、SDIO TX FIFO 写入、TX 页/OQT 流控、H2C 命令、STA 管理与 WPA2 软件加密路径。实板（OpenWrt 25.12.7 / Linux 6.12.122）上可完成扫描、WPA2 关联、DHCP、ping 与 iperf3 双向传输；在主机 2.4 GHz AP（信道 13、20 MHz、约 -27 dBm）实测板卡→主机 UDP 12.9 Mbps / TCP 10.3 Mbps，主机→板卡 UDP 10.2 Mbps / TCP 10.1 Mbps，AP 侧双向链路速率 72.2 Mbps（MCS7 short GI）。接口 up 时直接 `rmmod` 可正确停止 TX/RX、释放工作队列与 SDIO 中断，无 WARN/oops。首期不启用 AMPDU/AMSDU、硬件加密和硬件 TX report，详见 [docs/implementation-plan.md](./docs/implementation-plan.md) 的 M5 记录。本板 eFuse 仅含 18 字节物理数据且 `0x11A` MAC 为 `0xff`，驱动按计划发出警告并回退随机 MAC，crystal cap/TX 功率使用默认值。下一步为 M6（AP 模式与加密）。
+> 当前状态：**M6 已完成**——在 M5 TX/STA 基础上实现 AP 模式与硬件 CAM 加密：支持 `NL80211_IFTYPE_AP`、Beacon 模板/更新（`start_ap` / `stop_ap` / `set_tim` 与独立 Beacon work）、AP 客户端 MACID/速率掩码/媒体状态 H2C 管理、AP RX 过滤、16 项 CAM 密钥管理与 CCMP/WEP/TKIP 硬件加解密路径（TX descriptor `SEC_TYPE`，AP 广播/组播 `EN_DESC_ID`）。实板（OpenWrt 25.12.7 / Linux 6.12.122）使用真实 `hostapd` 验证开放 AP 与 WPA2-CCMP AP：客户端扫描、认证、关联、DHCP（开放 AP 客户端获得 `192.168.50.18`）、双向 ARP/组密钥、ping、iperf3 均通过；15 s GTK rekey 连续 4 轮及 3 次客户端重连后仍保持 `authorized`，AP 运行中直接 `rmmod` 无 WARN/oops。当前环境 AP 模式 UDP 板卡→主机约 10.5 Mbps、TCP 约 4–8 Mbps，STA WPA2 回归双向 TCP 约 6.8 Mbps；受单客户端硬件条件限制，多客户端并发尚未实机验证（驱动按 15 个客户端 MACID 实现）。未启用 AMPDU/AMSDU 与硬件 TX report，详见 [docs/implementation-plan.md](./docs/implementation-plan.md) 的 M6 记录。本板 eFuse 仅含 18 字节物理数据且 `0x11A` MAC 为 `0xff`，驱动按计划发出警告并回退随机 MAC，crystal cap/TX 功率使用默认值。下一步为 M7（稳定性、性能与清理）。
 > 后续所有实现与验证约定见 [Agent.md](./Agent.md)，详细计划见 [docs/implementation-plan.md](./docs/implementation-plan.md)。
 
 ---
@@ -112,8 +112,9 @@ RTL8188F 系列使用“伪地址”映射到 SDIO function 1 的不同设备 ID
 
 ### 3.2 数据路径
 
-- **TX**：`mac80211` 交付 `sk_buff` -> 预留并填充 **40 字节 TX descriptor**（`TXDESC_SIZE = 40`，偏移 `TXDESC_OFFSET = 40`）-> 按 AC 选择 HIQ/MIQ/LOQ -> CMD53 写入对应 TX FIFO。描述符位域见 `include/rtl8188f_xmit.h`。
-- **RX**：中断触发后从 RX0 FIFO 通过 CMD53 读取数据 -> 每条记录前有 **24 字节 RX status descriptor** -> 解析长度、速率、加密、PHY 状态等信息，剥离 descriptor 与 driver info 后通过 `ieee80211_rx_irqsafe()` 上交 `mac80211`。位域见 `include/rtl8188f_xmit.h` 中的 `RX_STATUS_DESC_*_8188F` 宏。
+- **TX**：`mac80211` 交付 `sk_buff` -> 预留并填充 **40 字节 TX descriptor**（`TXDESC_SIZE = 40`，偏移 `TXDESC_OFFSET = 40`）-> 按 AC 选择 HIQ/MIQ/LOQ（Beacon 使用 `queue_sel=0x10` 进入 HIQ 并插到待发队列头部）-> CMD53 写入对应 TX FIFO。描述符位域见 `include/rtl8188f_xmit.h`；硬件加密时填写 `SEC_TYPE[23:22]`（WEP/TKIP=1、CCMP=3），AP 组播/广播使用组密钥时置 `EN_DESC_ID[21]` 并将 `MACID` 指向 CAM 索引。
+- **RX**：中断触发后从 RX0 FIFO 通过 CMD53 读取数据 -> 每条记录前有 **24 字节 RX status descriptor** -> 解析长度、速率、加密、PHY 状态等信息，剥离 descriptor 与 driver info 后通过 `ieee80211_rx_irqsafe()` 上交 `mac80211`。RX status `security` 非零且 `swdec=0` 时上报 `RX_FLAG_DECRYPTED`（硬件已解密）。位域见 `include/rtl8188f_xmit.h` 中的 `RX_STATUS_DESC_*_8188F` 宏。
+- **AP / 加密**：AP 使用 `MSR` linktype 3、Beacon 寄存器与 `ieee80211_beacon_get()`；客户端 `sta_add` 分配 MACID（1–15，0 保留给组播/广播），通过 H2C `0x40` 配置每 MACID 速率掩码、通过 H2C `0x01` 上报媒体状态（AP 启动用 role 0，AP 客户端用 role STA=1）。硬件加密通过 16 项 CAM 完成，密钥管理见 `wifi/mac80211/rtl8189ftv_crypto.c`。
 - **中断与休眠**：SDIO 寄存器访问可能休眠，严禁在硬中断上下文中直接访问设备。使用线程化中断 / 工作队列处理 RX 与 TX 完成。
 
 ### 3.3 硬件初始化顺序（厂商流程摘要）
@@ -153,10 +154,12 @@ rtl8189ftv-mac80211/
 │   └── rtl8189ftv_phy.c      # BB/RF 初始化表、信道、功率、校准（M3）
 ├── wifi/
 │   └── mac80211/
-│       ├── rtl8189ftv_ops.c  # ieee80211_ops（M3–M6）
-│       ├── rtl8189ftv_rx.c   # RX 中断/工作队列、descriptor 解析（M4）
-│       ├── rtl8189ftv_tx.h   # TX/STA 接口声明
-│       └── rtl8189ftv_tx.c   # TX 描述符、队列流控、H2C、STA 管理（M5）
+│       ├── rtl8189ftv_ops.c     # ieee80211_ops（STA/AP、set_key 等，M3–M6）
+│       ├── rtl8189ftv_rx.c      # RX 中断/工作队列、descriptor 解析、RX 过滤（M4/M6）
+│       ├── rtl8189ftv_tx.h      # TX/STA/AP 接口声明
+│       ├── rtl8189ftv_tx.c      # TX 描述符、队列流控、H2C、STA/AP 与 Beacon（M5/M6）
+│       ├── rtl8189ftv_crypto.h  # CAM/加密接口声明
+│       └── rtl8189ftv_crypto.c  # 16 项 CAM、密钥配置、硬件加解密（M6）
 ├── docs/
 ├── Makefile
 ├── Kbuild
@@ -184,6 +187,8 @@ rtl8189ftv-mac80211/
 | 信道切换/功率设置 | `hal/rtl8188f/rtl8188f_phycfg.c`：`phy_SwChnl8188F()`、`PHY_SetTxPowerLevel8188F()` |
 | 厂商驱动版本 | `v5.7.9_35795.20191128` |
 | 实板芯片识别（上电后） | `REG_SYS_CFG=0x10441523`：`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R` |
+| AP Beacon 关键寄存器 | `BCN_CTRL=0x550`、`BCN_INTERVAL=0x554`、`ATIMWND=0x55a`、`TSFTR_SYN_OFFSET=0x518`、`DUAL_TSF_RST=0x553`、`CCK_CHECK=0x454`、`FWHW_TXQ_CTRL=0x420`、`TBTT_PROHIBIT=0x540`、`TDECTRL=0x208`、`DWBCN1_CTRL=0x228` |
+| CAM / 安全寄存器 | `CAM_CMD=0x670`、`CAM_WRITE=0x674`、`SECURITY_CFG=0x680`；CAM 16 项（每项 8 个 dword，索引移位 3）；`CR` bit9 使能安全引擎 |
 
 ---
 
@@ -263,7 +268,7 @@ make -C $KDIR \
   modules
 ```
 
-当前 `Kbuild`（M5 状态）：
+当前 `Kbuild`（M6 状态）：
 
 ```make
 ccflags-y += -I$(src)/core -I$(src)/transport/sdio -I$(src)/firmware \
@@ -279,7 +284,8 @@ rtl8189ftv-y := core/rtl8189ftv_core.o \
 		platform/rtl8189ftv_phy.o \
 		wifi/mac80211/rtl8189ftv_ops.o \
 		wifi/mac80211/rtl8189ftv_rx.o \
-		wifi/mac80211/rtl8189ftv_tx.o
+		wifi/mac80211/rtl8189ftv_tx.o \
+		wifi/mac80211/rtl8189ftv_crypto.o
 ```
 
 `NOSTDINC_FLAGS` 与 `KBUILD_EXTRA_SYMBOLS` 的设置可直接类比 OpenWrt 的 `package/kernel/rtl8812au-ct/Makefile`。后续若集成进 OpenWrt，再增加 `KernelPackage` 定义即可，不影响本地秒级迭代。
@@ -337,9 +343,33 @@ wpa_passphrase "SSID" "password" > /tmp/wpa.conf
 wpa_supplicant -i wlan0 -c /tmp/wpa.conf -B
 udhcpc -i wlan0
 
-# AP 模式（示例）
-hostapd /etc/hostapd.conf
+# AP 模式（示例，开放或 WPA2-CCMP）
+cat > /tmp/hostapd.conf <<'EOF'
+interface=wlan0
+driver=nl80211
+ctrl_interface=/var/run/hostapd
+ssid=rtl8189-ap
+hw_mode=g
+channel=13
+ieee80211n=1
+ht_capab=[HT20]
+wmm_enabled=1
+country_code=CN
+# WPA2-CCMP 时取消注释以下 5 行
+#wpa=2
+#wpa_key_mgmt=WPA-PSK
+#rsn_pairwise=CCMP
+#wpa_passphrase=test12345
+#wpa_group_rekey=15
+EOF
+iw phy "$phy" interface add wlan0 type __ap
+ip link set wlan0 up
+hostapd -B -P /tmp/hostapd.pid /tmp/hostapd.conf
+ip addr add 192.168.50.1/24 dev wlan0
+# 如使用板载 DHCP：可用 dnsmasq --interface=wlan0 --dhcp-range=192.168.50.10,192.168.50.20,12h
 ```
+
+> AP 测试注意：主机侧使用内置无线网卡（如 `wlp0s20f3`）作为客户端，不要改动外置 USB 网卡（如 `wlxa047d762edf1`）的现有连接；测试时建议关闭客户端主机 Wi-Fi 省电（`iw dev wlp0s20f3 set power_save off`），否则省电客户端接收广播/组播会出现额外延迟；测试后恢复主机连接与 NetworkManager 配置。OpenWrt `fw4` 默认只允许 `br-lan` 输入，给独立 `wlan0` 分配测试 IP 时需临时添加允许 `iifname "wlan0"` 的规则，测试后 `/etc/init.d/firewall reload` 清理。
 
 > 若板端 `/etc/config/wireless` 存在由 `netifd` 管理的 `radio0`，开机/`wifi reload` 时可能自动创建或移除 `wlan0` 并干扰手动测试；可临时 `uci set wireless.radio0.disabled=1 && uci commit wireless && wifi reload`，测试后恢复。当前仓库固件镜像默认未带 `rtl8188fufw.bin` 时，需先放入 `/lib/firmware/rtlwifi/`。
 
@@ -355,8 +385,8 @@ hostapd /etc/hostapd.conf
 | M3 | 已完成 | eFuse 解析、MAC/BB/RF 初始化与校准 | 读出有效 MAC 地址、RF 类型；信道/功率可配置 |
 | M4 | 已完成 | RX 路径与中断处理 | 能收到管理帧并交给 mac80211（scan 有结果） |
 | M5 | 已完成 | TX 路径、STA 模式、H2C 与软件加密 | WPA2 关联、DHCP、ping、iperf3 双向传输通过 |
-| M6 | 待开始 | AP 模式、加密与稳定性 | hostapd 正常启动，客户端可关联并打流 |
-| M7 | 待开始 | 电源管理、性能与清理 | 吞吐稳定，卸载/重载无泄漏，`checkpatch` 通过 |
+| M6 | 已完成 | AP 模式、硬件 CAM 加密与稳定性 | hostapd 正常启动，开放/WPA2-CCMP 客户端关联、DHCP、组密钥、重连/重密钥与 iperf3 通过；AP 运行中 `rmmod` 无 WARN/oops |
+| M7 | 待开始 | 稳定性、性能、AMPDU/省电与清理 | 长稳与多客户端验证，吞吐稳定，卸载/重载无泄漏，`checkpatch` 通过 |
 
 ---
 
@@ -377,7 +407,7 @@ hostapd /etc/hostapd.conf
 | 路径 | 参考价值 |
 | --- | --- |
 | `drivers/net/wireless/realtek/rtl8xxxu/8188f.c` | 8188F 芯片初始化表、RF 类型识别、信道切换、发射功率、crystal cap、spur calibration；但仅 USB 总线 |
-| `drivers/net/wireless/realtek/rtl8xxxu/core.c` | `mac80211` 驱动框架、eFuse、TX/RX 流程（USB 版） |
+| `drivers/net/wireless/realtek/rtl8xxxu/core.c` | `mac80211` 驱动框架、eFuse、TX/RX 流程（USB 版）；AP `start_ap` / Beacon work / CAM `set_key` 参考 |
 | `drivers/net/wireless/realtek/rtlwifi/rtl8188ee/` | 8188E 系列 PHY/BB/RF 代码与寄存器表 |
 | `drivers/net/wireless/realtek/rtw88/sdio.c` | 主线 `mac80211` 驱动如何封装 SDIO 总线访问、中断、RX/TX 工作队列 |
 | `drivers/net/wireless/realtek/rtw88/rtw8821cs.c` | SDIO + mac80211 芯片驱动实现范例（含固件加载思路） |
@@ -386,7 +416,9 @@ hostapd /etc/hostapd.conf
 
 | 路径 | 提取内容 |
 | --- | --- |
-| `../rtl8189ES_linux/hal/rtl8188f/rtl8188f_hal_init.c` | 固件下载、LLT 初始化、MAC/BB/RF 配置入口 |
+| `../rtl8189ES_linux/hal/rtl8188f/rtl8188f_hal_init.c` | 固件下载、LLT 初始化、MAC/BB/RF 配置入口；AP Beacon/SEC_TYPE 相关位域 |
+| `../rtl8189ES_linux/hal/hal_com.c` | `rtw_sec_write_cam_ent()` / `rtw_sec_write_cam()` CAM 写入与轮询序列、AP 组密钥处理 |
+| `../rtl8189ES_linux/core/rtw_mlme_ext.c`、`core/rtw_ap.c` | 组密钥/单播密钥 CAM 地址选择、AP 模式 SEC_CFG 与 Beacon 控制流程 |
 | `../rtl8189ES_linux/hal/rtl8188f/sdio/sdio_ops.c` | SDIO 地址转换、CMD52/CMD53、RX FIFO 读取与中断 |
 | `../rtl8189ES_linux/hal/rtl8188f/sdio/sdio_halinit.c` | SDIO 上电/初始化完整流程 |
 | `../rtl8189ES_linux/hal/rtl8188f/rtl8188f_phycfg.c` | BB 配置、信道切换、功率设置 |

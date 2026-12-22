@@ -626,6 +626,8 @@ void rtl8189ftv_rx_stop(struct rtl8189ftv_dev *rtl)
 
 void rtl8189ftv_rx_config_filters(struct rtl8189ftv_dev *rtl, u32 flags)
 {
+	struct ieee80211_vif *vif = READ_ONCE(rtl->vif);
+	bool ap = vif && vif->type == NL80211_IFTYPE_AP;
 	u32 rcr = rtl->rcr;
 
 	if (flags & FIF_FCSFAIL)
@@ -633,7 +635,7 @@ void rtl8189ftv_rx_config_filters(struct rtl8189ftv_dev *rtl, u32 flags)
 	else
 		rcr &= ~RTL8189FTV_RCR_ACCEPT_CRC32;
 
-	if (flags & FIF_BCN_PRBRESP_PROMISC)
+	if (ap || (flags & FIF_BCN_PRBRESP_PROMISC))
 		rcr &= ~(RTL8189FTV_RCR_CHECK_BSSID_MATCH |
 			 RTL8189FTV_RCR_CHECK_BSSID_BEACON);
 	else
@@ -650,7 +652,7 @@ void rtl8189ftv_rx_config_filters(struct rtl8189ftv_dev *rtl, u32 flags)
 	else
 		rcr &= ~RTL8189FTV_RCR_ACCEPT_AP;
 
-	if (flags & FIF_PSPOLL)
+	if (ap || (flags & FIF_PSPOLL))
 		rcr |= RTL8189FTV_RCR_ACCEPT_PM;
 	else
 		rcr &= ~RTL8189FTV_RCR_ACCEPT_PM;

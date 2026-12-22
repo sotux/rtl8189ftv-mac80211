@@ -28,6 +28,12 @@ void rtl8189ftv_tx_clear_interface(struct rtl8189ftv_dev *rtl,
 int rtl8189ftv_tx_bss_info(struct rtl8189ftv_dev *rtl,
 			   struct ieee80211_vif *vif,
 			   struct ieee80211_bss_conf *info, u64 changed);
+int rtl8189ftv_tx_start_ap(struct rtl8189ftv_dev *rtl,
+			   struct ieee80211_vif *vif,
+			   struct ieee80211_bss_conf *info);
+void rtl8189ftv_tx_stop_ap(struct rtl8189ftv_dev *rtl,
+			   struct ieee80211_vif *vif);
+int rtl8189ftv_tx_set_tim(struct rtl8189ftv_dev *rtl);
 int rtl8189ftv_tx_conf_tx(struct rtl8189ftv_dev *rtl, u16 queue,
 			  const struct ieee80211_tx_queue_params *params);
 int rtl8189ftv_tx_sta_add(struct rtl8189ftv_dev *rtl,

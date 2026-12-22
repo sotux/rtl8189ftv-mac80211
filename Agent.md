@@ -14,7 +14,7 @@
 
 **只允许修改本仓库。** 除非用户明确要求，不要修改 `rtl8189ES_linux` 或 `openwrt` 中的任何文件。
 
-当前状态：M0、M1、M2、M3、M4、M5 已完成。仓库已包含 Out-of-Tree 构建骨架、SDIO 寄存器读写、上电/下电序列、固件下载、eFuse 解析、MAC/BB/RF 初始化、LLT/队列初始化、`mac80211` 注册、RX 路径、TX 路径与 STA 模式；上电后实板读得 `REG_SYS_CFG=0x10441523`（`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R`），`iw phy` 显示 2.4 GHz 1–14 信道与 HT20 MCS 0–7，实板可完成扫描、WPA2 关联、DHCP、ping 与 iperf3 双向传输，接口 up 时直接 `rmmod` 无 WARN/oops。下一步为 M6（AP 模式与加密）；后续按本文第 5 节顺序推进。
+当前状态：M0、M1、M2、M3、M4、M5、M6 已完成。仓库已包含 Out-of-Tree 构建骨架、SDIO 寄存器读写、上电/下电序列、固件下载、eFuse 解析、MAC/BB/RF 初始化、LLT/队列初始化、`mac80211` 注册、RX 路径、TX 路径、STA 模式、AP 模式与硬件 CAM 加密；上电后实板读得 `REG_SYS_CFG=0x10441523`（`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R`），`iw phy` 显示 2.4 GHz 1–14 信道与 HT20 MCS 0–7。实板已验证 STA WPA2 关联/DHCP/ping/iperf3，以及真实 `hostapd` 开放 AP/WPA2-CCMP AP 的关联、DHCP、组密钥、GTK rekey、重连、iperf3 与 AP 运行中 `rmmod`（无 WARN/oops）。下一步为 M7（稳定性、性能与清理）；后续按本文第 5 节顺序推进。
 
 ---
 
@@ -36,6 +36,7 @@
 | 网络与 SSH | 主机与开发板通过网线直连；开发板 LAN 口 IP `192.168.1.1`，可直接 `ssh root@192.168.1.1` 登录 |
 | 板上内核版本 | `6.12.122`，模块目录 `/lib/modules/6.12.122` |
 | 调试连接 | 以太网 SSH（`ssh root@192.168.1.1`），串口 `uart0` 115200 可选 |
+| 主机测试无线网卡 | 使用主机内置 `wlp0s20f3` 做 STA/AP 测试；外置 USB 网卡（当前 `wlxa047d762edf1`）保持既有连接，不要改动，避免主机断网 |
 
 关键事实：OpenWrt `openwrt-25.12.7-cust`（Linux 6.12.122）内核树 `.config` 中 **`CONFIG_MAC80211` / `CONFIG_CFG80211` 未编进内核**，实际 `mac80211.ko` / `cfg80211.ko` 来自 backports 6.18.67。不要用内核树里的 `net/mac80211` 头文件或默认 `Module.symvers` 编译本驱动，否则符号解析会失败。
 
@@ -64,6 +65,17 @@
   - H2C：`REG_HMTFR=0x1cc`、`HMBOX_0=0x1d0`、`HMBOX_EXT0=0x1f0`，4 个 mailbox；媒体状态命令 `0x01`（厂商 MLME STA 使用 `BIT(0)|(H2C_MSR_ROLE_AP=2 << 4)`）、MACID 配置命令 `0x40`（`ramask` 来自 `supp_rates` 与 HT MCS `rx_mask`）。
   - WPA2 首期走 mac80211 软件加密（无 `.set_key`，descriptor `SEC_TYPE=0`）；必须提供 `.ampdu_action` 桩返回 `-EOPNOTSUPP`，否则 mac80211 会因缺少回调在 `ieee80211_start_tx_ba_session()` 中 WARN。
   - 当前 TX 完成为乐观 ACK 上报，未启用硬件 TX report，也不支持 AMPDU/AMSDU；吞吐与重传统计不代表真实空口情况。
+- AP / Beacon 要点（M6 已验证）：
+  - 接口模式：`wiphy->interface_modes` 增加 `BIT(NL80211_IFTYPE_AP)`，`max_ap_assoc_sta=15`（MACID 1–15 给客户端，0 保留组播/广播；`MSR` linktype AP=3、STA=2）。
+  - AP 初始化寄存器（`rtl8189ftv_tx_set_interface()` / `rtl8189ftv_tx_init_ap_regs()`）：`BCN_CTRL(0x550)=DIS_TSF_UPDATE|MBSSID`、`ATIMWND(0x55a)=0x0c`、`TSFTR_SYN_OFFSET(0x518)=0x7fff`、`DUAL_TSF_RST(0x553)=BIT(0)`，再写 `BCN_CTRL=DIS_TSF_UPDATE|ENABLE|MBSSID|TX_RPT`，并清 `CCK_CHECK(0x454)` 的 `BIT(5)`（BCN port 0）。`start_ap` 写 `BCN_INTERVAL(0x554)`、BSSID/本机 MAC、上报媒体状态；`stop_ap` 停止 Beacon 并上报断开。
+  - Beacon 下发：`ieee80211_beacon_get()` 获取模板，清 `TDECTRL(0x208)+2` 的 `BIT(0)`（BCN_VALID）与 `DWBCN1_CTRL(0x228)+2` 的 `BIT(4)`（SW_BCN_SEL，port0），以 `queue_sel=0x10`（BEACON→HIQ）经正常 TX 路径发送并轮询 BCN_VALID（300×50–100 us）；Beacon 必须插到 `tx_pending` 队首，避免被数据队列拖后导致 `beacon valid timeout`。触发点：`BSS_CHANGED_BEACON_ENABLED`（`FWHW_TXQ_CTRL+2(0x422)` bit6、`TBTT_PROHIBIT(0x540)+1/2` 启停）、`BSS_CHANGED_BEACON`、`.set_tim`；硬件按 `BCN_INTERVAL` 自动重复发送最新 Beacon。
+  - AP 客户端管理：`sta_add` 分配 MACID，H2C `0x40` 写入该 MACID 的速率掩码（legacy `supp_rates` + HT MCS `rx_mask<<12`，SGI bit7），H2C `0x01` 上报媒体状态（`BIT(0)|(role<<4)`, `macid`；AP 启动用 role 0/macid 0，AP 客户端用 `H2C_ROLE_STA=1` + 客户端 macid；STA 接口用 `H2C_ROLE_AP=2` + macid 0）。`sta_remove` 上报断开并归还 MACID。
+  - AP RX 过滤：`configure_filter` 在 AP 模式下清除 `RCR_CHECK_BSSID_MATCH|CHECK_BSSID_BEACON`，并强制 `ACCEPT_PM` 以接收 PS-Poll；其余仍按 mac80211 flags 配置。
+  - 实测注意：AP 客户端主机若开启 Wi-Fi 省电，广播/ARP 首个包可能出现约 50–600 ms 额外延迟；测试时关闭客户端省电（`iw dev wlp0s20f3 set power_save off`）。单客户端硬件条件下验证了 15 s GTK rekey 4 轮、3 次重连、AP 运行中 rmmod；多客户端并发（≥2）尚未实机验证，留待 M7。
+- CAM / 硬件加密要点（M6 已验证）：
+  - 寄存器：`CAM_CMD=0x670`（bit31 轮询、bit16 写、低位移 `idx<<3`）、`CAM_WRITE=0x674`、`SECURITY_CFG=0x680`；16 个 CAM 项（bitmap+mutex 管理）。每项 8 个 dword，`j=7..0` 写入：j=0 为 `ctrl|mac[0..1]`，j=1 为 `mac[2..5]`，j=2..5 为 16 字节密钥，j=6/7 写 0；每写一次 `CAM_WRITE` 后向 `CAM_CMD` 写 `POLLING|WRITE|(idx<<3)+j` 并等待 bit31 清零。
+  - CAM ctrl：`BIT(15)` valid、`BIT(6)` group（非 pairwise）、bits5:2 为 cipher 低 4 位（WEP40=1、TKIP=2、CCMP=4、WEP104=5）、bits1:0 为 `keyidx`。MAC 地址：pairwise 用 `sta->addr`；AP 组密钥用 `vif->addr`；STA 组密钥用 BSSID/AP 地址。`set_key` 同时置 `CR(0x100)` bit9 并写 `SECURITY_CFG=0xcf`；key flags 设置 `GENERATE_IV`，CCMP 加 `SW_MGMT_TX`，TKIP 加 `GENERATE_MMIC`；`wiphy->cipher_suites` 仅 advertise WEP40/WEP104/TKIP/CCMP。
+  - TX 硬件加密：descriptor dword1 `SEC_TYPE[23:22]`（WEP/TKIP=1、CCMP=3）；AP 广播/组播带 `hw_key` 时置 `EN_DESC_ID[21]`、`MACID` 使用 `hw_key_idx`；RX status `security != 0 && !swdec` 时上交 `RX_FLAG_DECRYPTED`。已验证开放 AP/WPA2-CCMP AP、STA WPA2 回归、双向 ARP 组密钥、GTK rekey；TKIP/WEP 已按同序列实现但未做空口实机验证。
 - 供电 `reg_vcc3v3` 固定 3.3V，DTS 中没有独立的 WiFi reset/power GPIO。
 - 芯片为 802.11n 1T1R 2.4 GHz，与 RTL8188FU 同代基带，差别主要是 SDIO 接口。
 
@@ -162,10 +174,10 @@ SDIO 初始化参考 `os_dep/linux/sdio_intf.c`：`sdio_enable_func()`、`sdio_s
 - `tx`：把 `skb` 写入 SDIO TX FIFO，返回 `NETDEV_TX_OK`，注意停止队列/唤醒队列的流控。
 - `add_interface` / `remove_interface`：记录 vif 类型、BSSID/SSID、MACID/CAM 映射。
 - `config`：信道切换（11a/b/g/n 能力映射到 `hw->wiphy->bands`）、监听/空闲状态。
-- `bss_info_changed`：Beacon、关联状态、基本速率等。
-- `sta_add` / `sta_remove` / `sta_state`：STA/AP 模式 MACID 管理。
-- `set_key` / `set_default_key`：CAM 密钥配置；若初期未实现硬件加密，需确认 mac80211 回退到软件加密并与厂商硬件路径行为一致。
-- `configure_filter`：RX 过滤（管理帧、控制帧、多播等）。
+- `bss_info_changed`：Beacon、关联状态、基本速率等；M6 已增加 AP Beacon 使能/更新与 `start_ap` / `stop_ap` / `set_tim`。
+- `sta_add` / `sta_remove` / `sta_state`：STA/AP 模式 MACID 管理；M6 已实现 AP 客户端 MACID/速率掩码/媒体状态 H2C。
+- `set_key` / `set_default_key`：CAM 密钥配置；M6 已实现 16 项 CAM 的 CCMP/WEP/TKIP 硬件加密与 AP 组密钥，不再走纯软件加密。
+- `configure_filter`：RX 过滤（管理帧、控制帧、多播等）；AP 模式清除 BSSID 检查并允许 PS-Poll。
 - `ampdu_action`：首期可不启用聚合，用 `IEEE80211_HW_SUPPORTS_HT_CCK_RATES` / `max_ht_ampdu` 能力限制，或按需实现。
 - `sw_scan_start` / `sw_scan_complete`（或 `hw_scan`，优先选择简单可靠的 sw scan）。
 - 能力标志：首期建议 `IEEE80211_HW_SIGNAL_DBM`、`IEEE80211_HW_SUPPORTS_PS` 暂不启用省电，按验证结果逐步开启。
@@ -211,9 +223,12 @@ rtl8189ftv-mac80211/
 │   └── rtl8189ftv_phy.c           # BB/RF 初始化表、信道、功率、校准
 └── wifi/
     └── mac80211/
-        ├── rtl8189ftv_ops.c       # ieee80211_ops
-        ├── rtl8189ftv_tx.c        # TX 描述符与发送
-        └── rtl8189ftv_rx.c        # RX 中断/工作队列与描述符解析
+        ├── rtl8189ftv_ops.c       # ieee80211_ops（STA/AP、set_key 等）
+        ├── rtl8189ftv_tx.c        # TX 描述符、队列流控、H2C、STA/AP 与 Beacon
+        ├── rtl8189ftv_tx.h
+        ├── rtl8189ftv_rx.c        # RX 中断/工作队列、描述符解析与 RX 过滤
+        ├── rtl8189ftv_crypto.c    # 16 项 CAM、密钥配置与硬件加解密
+        └── rtl8189ftv_crypto.h
 ```
 
 实现顺序（每步先在板上验证再进入下一步）：
@@ -239,9 +254,9 @@ rtl8189ftv-mac80211/
 6. **M5 TX 路径与 STA 模式（已完成）**
    - 实现 TX descriptor 填充、队列选择、页/OQT 流控、H2C 与 STA 管理；软件加密。
    - 实板扫描、WPA2 关联、DHCP、ping、iperf3 双向验证通过；接口 up 时 `rmmod` 无 WARN/oops。
-7. **M6 AP 模式与加密**
-   - 接口类型支持 AP；`bss_info_changed` Beacon 配置；CAM 密钥。
-   - hostapd 启动，客户端关联与数据转发。
+7. **M6 AP 模式与加密（已完成）**
+   - 接口类型支持 AP；`bss_info_changed` Beacon 配置；16 项 CAM 密钥与硬件加解密。
+   - 已用真实 `hostapd` 验证开放 AP/WPA2-CCMP AP：客户端扫描、认证、关联、DHCP、双向 ARP/组密钥、ping、iperf3、GTK rekey、重连与 AP 运行中 `rmmod` 通过；多客户端（≥2）留待 M7。
 8. **M7 稳定性**
    - 卸载/重载、连续扫描、吞吐、长稳；修复内存/队列泄漏。
    - 通过内核 `checkpatch.pl` 检查（若可用）。
@@ -344,7 +359,7 @@ iw dev wlan0 scan | head -50
 - **M3**：`iw phy` 展示 2.4 GHz 信道与 HT 能力；本板 eFuse 无 MAC 时打印警告并回退随机地址；可添加 monitor 接口切换 1/11/6 并检查 `RF_MODE_AG` 读回值。
 - **M4**：`iw dev wlan0 scan` 能列出周边 AP；可加载 `debug=3` 观察 RX/IRQ 日志。
 - **M5**：`wpa_supplicant` 关联成功，`udhcpc` 获取 IP，`ping` 网关，`iperf3` 双向打流；可加载 `debug=7`（bit2）观察 TX 描述符/队列/关联日志。
-- **M6**：`hostapd` 启动，客户端关联并获取 IP。
+- **M6**：`hostapd` 启动（开放/WPA2-CCMP），`iw dev` 显示 `type AP`；客户端（如主机内置 `wlp0s20f3`，勿动外置 USB 网卡连接）扫描、关联、DHCP、ping、iperf3；验证双向 ARP/组密钥与 `wpa_group_rekey=15` 多轮重密钥；客户端重连后仍 `authorized`；AP 运行中 `rmmod` 无 WARN/oops。测试主机建议关闭 Wi-Fi 省电（`iw dev wlp0s20f3 set power_save off`），测试结束恢复 NetworkManager 配置与主机连接。
 
 测试结束后检查：
 
@@ -375,6 +390,10 @@ insmod /tmp/rtl8189ftv.ko
 13. **TX 页流控与上下文**：`.tx` 可能在原子上下文执行，不能直接休眠等待 TX 页；页/OQT 不足时入队后由 workqueue 轮询/延迟重试。本地 `FREE_TXPG`/`HISR` 等长于 4 字节的对齐访问走 CMD53 可避免 CMD52 逐字节读取造成明显轮询开销。
 14. **手动测试与 netifd 冲突**：若板端 `/etc/config/wireless` 存在 `radio0` 且驱动开机自动加载，OpenWrt `netifd`/`wifi-scripts` 可能自动创建/移除 `wlan0` 并报 `Not supported (-95)`；手动 `iw ... interface add wlan0` 前可临时 `uci set wireless.radio0.disabled=1 && uci commit wireless && wifi reload`，测试完成后恢复配置。
 15. **2.4 GHz 环境干扰**：实测同一驱动在拥挤信道（信道 9）吞吐明显低于干净信道（信道 13）；验证吞吐时记录 AP 信道/带宽/信号，并优先使用可控的干净信道进行对比。
+16. **AP Beacon 更新顺序**：Beacon 必须优先于普通数据帧（当前队列头部插入 `tx_pending`），否则数据繁忙时 `BCN_VALID` 轮询超时；Beacon work 只在 `BSS_CHANGED_BEACON_ENABLED`/`BSS_CHANGED_BEACON`/`.set_tim` 时调度，硬件按 `BCN_INTERVAL` 自动重复最新 Beacon，不要按每个 TBTT 轮询软件重发。
+17. **CAM/组密钥**：AP 组密钥 CAM 项的 MAC 必须使用 AP 本机 MAC（vendor 行为），STA 组密钥用 BSSID；AP 广播/组播 TX descriptor 需置 `EN_DESC_ID` 且 `MACID` 指向组密钥 CAM 索引，否则客户端无法解密广播。CAM 写序列为 8 个 dword（j=7..0），每步轮询 `CAM_CMD` bit31；`set_key` 失败/不支持 cipher 返回 `-EOPNOTSUPP` 时 mac80211 才可回退软件加密。
+18. **AP 测试环境**：只使用主机内置无线 `wlp0s20f3`（或等效备用网卡），不要改动外置 USB 网卡（`wlxa047d762edf1`）的现有连接以免主机断网；测试后删除临时 NetworkManager profile 并恢复主机连接；`fw4` 默认拒绝独立 `wlan0` 输入，临时测试需放行并在结束后 reload firewall。
+19. **省电与广播延迟**：客户端主机开着 Wi-Fi 省电时，AP 的广播/ARP 首个包可能延迟几十到几百毫秒（DTIM 唤醒），不要误判为组密钥失败；测试时关闭客户端省电并在报告中注明。AP 未实现多客户端并发实测与 AMPDU/AMSDU，留待 M7。
 
 ---
 

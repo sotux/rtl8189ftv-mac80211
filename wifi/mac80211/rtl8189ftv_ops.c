@@ -8,6 +8,7 @@
 #include "rtl8189ftv_phy.h"
 #include "rtl8189ftv_rx.h"
 #include "rtl8189ftv_tx.h"
+#include "rtl8189ftv_crypto.h"
 #include "rtl8189ftv_ops.h"
 
 static struct ieee80211_channel rtl8189ftv_2ghz_channels[] = {
@@ -185,6 +186,41 @@ static void rtl8189ftv_ops_bss_info_changed(struct ieee80211_hw *hw,
 			 changed, ret);
 }
 
+static int rtl8189ftv_ops_start_ap(struct ieee80211_hw *hw,
+				   struct ieee80211_vif *vif,
+				   struct ieee80211_bss_conf *link_conf)
+{
+	struct rtl8189ftv_dev *rtl = hw->priv;
+
+	return rtl8189ftv_tx_start_ap(rtl, vif, link_conf);
+}
+
+static void rtl8189ftv_ops_stop_ap(struct ieee80211_hw *hw,
+				   struct ieee80211_vif *vif,
+				   struct ieee80211_bss_conf *link_conf)
+{
+	struct rtl8189ftv_dev *rtl = hw->priv;
+
+	rtl8189ftv_tx_stop_ap(rtl, vif);
+}
+
+static int rtl8189ftv_ops_set_tim(struct ieee80211_hw *hw,
+				  struct ieee80211_sta *sta, bool set)
+{
+	struct rtl8189ftv_dev *rtl = hw->priv;
+
+	return rtl8189ftv_tx_set_tim(rtl);
+}
+
+static int rtl8189ftv_ops_set_key(struct ieee80211_hw *hw,
+				  enum set_key_cmd cmd,
+				  struct ieee80211_vif *vif,
+				  struct ieee80211_sta *sta,
+				  struct ieee80211_key_conf *key)
+{
+	return rtl8189ftv_crypto_set_key(hw, cmd, vif, sta, key);
+}
+
 static int rtl8189ftv_ops_conf_tx(struct ieee80211_hw *hw,
 				  struct ieee80211_vif *vif,
 				  unsigned int link_id, u16 queue,
@@ -232,6 +268,13 @@ static int rtl8189ftv_ops_ampdu_action(struct ieee80211_hw *hw,
 	return -EOPNOTSUPP;
 }
 
+static const u32 rtl8189ftv_cipher_suites[] = {
+	WLAN_CIPHER_SUITE_WEP40,
+	WLAN_CIPHER_SUITE_WEP104,
+	WLAN_CIPHER_SUITE_TKIP,
+	WLAN_CIPHER_SUITE_CCMP,
+};
+
 const struct ieee80211_ops rtl8189ftv_ops = {
 	.add_chanctx = ieee80211_emulate_add_chanctx,
 	.remove_chanctx = ieee80211_emulate_remove_chanctx,
@@ -245,6 +288,10 @@ const struct ieee80211_ops rtl8189ftv_ops = {
 	.config = rtl8189ftv_ops_config,
 	.configure_filter = rtl8189ftv_ops_configure_filter,
 	.bss_info_changed = rtl8189ftv_ops_bss_info_changed,
+	.start_ap = rtl8189ftv_ops_start_ap,
+	.stop_ap = rtl8189ftv_ops_stop_ap,
+	.set_tim = rtl8189ftv_ops_set_tim,
+	.set_key = rtl8189ftv_ops_set_key,
 	.conf_tx = rtl8189ftv_ops_conf_tx,
 	.sta_add = rtl8189ftv_ops_sta_add,
 	.sta_remove = rtl8189ftv_ops_sta_remove,
@@ -263,10 +310,14 @@ int rtl8189ftv_wifi_register(struct rtl8189ftv_dev *rtl)
 	hw->queues = 4;
 	hw->extra_tx_headroom = 40;
 	hw->sta_data_size = sizeof(struct rtl8189ftv_sta);
-	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
+	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) |
+				     BIT(NL80211_IFTYPE_AP);
+	hw->wiphy->max_ap_assoc_sta = 15;
 	hw->wiphy->available_antennas_tx = 1;
 	hw->wiphy->available_antennas_rx = 1;
 	hw->wiphy->bands[NL80211_BAND_2GHZ] = &rtl8189ftv_band_2ghz;
+	hw->wiphy->cipher_suites = rtl8189ftv_cipher_suites;
+	hw->wiphy->n_cipher_suites = ARRAY_SIZE(rtl8189ftv_cipher_suites);
 	hw->wiphy->rts_threshold = 2347;
 	rtl->rts_threshold = hw->wiphy->rts_threshold;
 

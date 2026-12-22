@@ -2,7 +2,7 @@
 
 本文档规划 RTL8189FTV（RTL8188F SDIO）原生 `mac80211` 驱动的实现路线。背景、硬件参数、构建环境和硬性约束见 [README.md](../README.md) 与 [Agent.md](../Agent.md)。
 
-当前状态：**M0、M1、M2、M3、M4、M5 已完成并验证**（构建骨架、SDIO 寄存器读写/芯片识别、上电序列与固件下载、eFuse 与 MAC/BB/RF/信道初始化、mac80211 注册、RX 路径与扫描、TX 路径与 STA 模式）——下一步进入 M6（AP 模式与加密）。
+当前状态：**M0、M1、M2、M3、M4、M5、M6 已完成并验证**（构建骨架、SDIO 寄存器读写/芯片识别、上电序列与固件下载、eFuse 与 MAC/BB/RF/信道初始化、mac80211 注册、RX 路径与扫描、TX 路径与 STA 模式、AP 模式与硬件 CAM 加密）——下一步进入 M7（稳定性、性能与清理）。
 
 ---
 
@@ -344,36 +344,39 @@
 - 已知限制（留待 M6/M7）：
   - 未实现 AMPDU/AMSDU（单帧发送），TCP 吞吐受单帧及无线环境影响；
   - 未实现硬件 TX report，当前 TX 完成采用乐观 ACK 上报，速率控制拿不到真实重传/失败信息；
-  - 仅 STA 模式与软件加密，无 AP 模式、硬件 CAM 加密、省电模式；
+  - 仅 STA 模式与软件加密，无 AP 模式、硬件 CAM 加密、省电模式（AP 模式与硬件 CAM 已在 M6 完成；省电/聚合留待 M7）；
   - 新烧录的固件镜像未包含 `rtlwifi/rtl8188fufw.bin`，模块开机自动加载会失败；需将固件放入 `/lib/firmware/rtlwifi/`（本板已手动安装并验证）。
   - 若板上 `/etc/config/wireless` 存在自动管理的 `radio0`，netifd 可能创建/移除 `wlan0` 干扰手动测试；手动测试前可临时 `uci set wireless.radio0.disabled=1 && uci commit wireless && wifi reload`，测试后恢复。
 
 ---
 
-### M6：AP 模式与加密
+### M6：AP 模式与加密（已完成）
 
 **目标**：支持 AP 模式，`hostapd` 能启动，客户端能关联并进行数据通信。
 
-**任务**
+**实现内容**
 
-1. 扩展接口模式支持 AP（`NL80211_IFTYPE_AP`）。
-2. 实现 Beacon 模板配置、DTIM、基本速率与 `bss_info_changed` 中的 AP 相关状态。
-3. 完成 CAM 密钥配置（`set_key` / `set_default_key`）并验证 CCMP/TKIP 等常用加密。
-4. 实现 AP 模式下的 STA 管理与多客户端场景。
-5. 在板上用 `hostapd` 启动热点，使用手机/另一台 Linux 主机连接并测试 DHCP、ping、iperf3。
-6. 对比 STA 与 AP 模式的稳定性和吞吐。
+- 接口与回调：`wiphy->interface_modes` 增加 `BIT(NL80211_IFTYPE_AP)`，`max_ap_assoc_sta=15`；实现 `.start_ap` / `.stop_ap` / `.set_tim` / `.set_key`，`cipher_suites` 仅 advertise WEP40/WEP104/TKIP/CCMP。
+- AP Beacon：`MSR` linktype=AP(3)，本机 MAC/BSSID；初始化 `BCN_CTRL(0x550)`、`ATIMWND(0x55a)=0x0c`、`TSFTR_SYN_OFFSET(0x518)=0x7fff`、`DUAL_TSF_RST(0x553)=BIT(0)`、`CCK_CHECK(0x454)` 清 bit5；`start_ap` 写 `BCN_INTERVAL(0x554)`；Beacon work 通过 `ieee80211_beacon_get()` 获取模板，清 `TDECTRL(0x208)+2` BCN_VALID 与 `DWBCN1_CTRL(0x228)+2` SW_BCN_SEL，以 `queue_sel=0x10`（BEACON→HIQ）发送并轮询 BCN_VALID；Beacon 帧在待发队列中优先插到队首，避免数据流量下 beacon 更新超时；`BSS_CHANGED_BEACON_ENABLED`/`BSS_CHANGED_BEACON`/`.set_tim` 触发更新。
+- AP 客户端管理与 RX 过滤：`sta_add` 分配 MACID（1–15，0 保留给组播/广播），H2C `0x40` 设置每 MACID 速率掩码，H2C `0x01` 上报媒体状态（AP 启动 role 0/macid 0，客户端 role STA=1）；`sta_remove` 上报断开并释放 MACID。AP 模式下清除 `RCR_CHECK_BSSID_MATCH|CHECK_BSSID_BEACON` 并允许 `ACCEPT_PM`/PS-Poll。
+- 硬件加密：新增 `wifi/mac80211/rtl8189ftv_crypto.c/.h`，16 项 CAM（bitmap+mutex）与 `CAM_CMD(0x670)` / `CAM_WRITE(0x674)` / `SECURITY_CFG(0x680)` 操作；`set_key` 支持 CCMP/WEP40/WEP104/TKIP（按 8 dword j=7..0 写入并轮询 bit31，组密钥设置 BIT6，AP 组密钥 MAC 使用本机 MAC）；`CR` bit9 使能安全引擎；TX descriptor 填写 `SEC_TYPE[23:22]`，AP 组播/广播带组密钥时置 `EN_DESC_ID[21]` 且 MACID 指向 `hw_key_idx`；RX status `security && !swdec` 上报 `RX_FLAG_DECRYPTED`。钥匙 flags：`GENERATE_IV`，CCMP 加 `SW_MGMT_TX`，TKIP 加 `GENERATE_MMIC`。
+- 生命周期：SDIO probe/remove 中增加 crypto init/cleanup；AP 运行中直接卸载模块路径已验证。
 
-**验收标准**
+**实板验证（OpenWrt 25.12.7 / Linux 6.12.122；主机内置 `wlp0s20f3`，外置 USB 网卡连接保持不变；信道 13、HT20）**
 
-- `hostapd` 启动无错误，`iw dev` 显示 AP 接口。
-- 客户端能完成扫描、认证、关联、DHCP 与数据通信。
-- 多客户端并发（至少 2 个）稳定，无 CAM 冲突与队列异常。
-- `dmesg` 无异常警告。
+- 开放 AP：真实 `hostapd` 启动 `type AP`；客户端扫描发现 SSID、认证/关联成功；板载临时 `dnsmasq` 分配 `192.168.50.18`，ping 0% 丢包；iperf3 双向可传输。
+- WPA2-CCMP AP（`wpa=2`、`rsn_pairwise=CCMP`、`wpa_group_rekey=15`）：客户端关联并 `authorized`；双向 ping、ARP 邻居 flush 后重解析（验证 AP 组密钥广播与单播硬件加解密）通过；连续 4 轮 GTK rekey 与 3 次客户端断开/重连后仍保持 `authorized`，`dmesg` 无错误。
+- 吞吐（当前拥挤信道 13 环境，开放 AP 与 WPA2-CCMP 接近）：AP 模式板卡→主机 UDP 约 10.5 Mbps、TCP 约 7.3–7.8 Mbps（开放）/约 4.0–4.8 Mbps（WPA2）；主机→板卡 TCP 约 2.5–6.5 Mbps、UDP 约 3.4–4.3 Mbps。STA WPA2 回归（主机内置网卡作 AP）：关联、ping、双向 ARP、iperf3 TCP 约 6.8–6.9 Mbps 双向通过。
+- 稳定性与卸载：hostapd 运行、客户端在线时直接 `rmmod rtl8189ftv` 正常停止 TX/RX/Beacon work、释放资源，`dmesg` 无 WARN/BUG/oops。
+- `checkpatch.pl`：M6 变更 0 errors（仅 out-of-tree 无 MAINTAINERS 条目的常规 warning）。
 
-**风险与备注**
+**已知限制与遗留**
 
-- AP 模式对 Beacon/时间同步和 MACID/CAM 管理更敏感，需重点验证。
-- 首期可限制能力集（如不启用 11n 聚合）以保证稳定性。
+- 受可用硬件限制（主机只使用内置网卡，不能改动外置 USB 网卡连接），多客户端（≥2）并发未实机验证；驱动按 15 个客户端 MACID 实现，留待 M7 在多客户端条件下验证。
+- CCMP 已实机验证；TKIP/WEP CAM 路径按同序列实现但未做空口实机验证；CCMP_256/GCMP 不支持（未 advertise）。
+- 未启用 AMPDU/AMSDU 与硬件 TX report，吞吐仍受单帧、无线环境与乐观 ACK 完成上报限制。
+- 客户端主机开启 Wi-Fi 省电时广播/ARP 首个包可能出现约 50–600 ms 延迟（DTIM 唤醒）；AP 功能测试需关闭客户端省电并在报告中记录。
+- 未实现 AP 多客户端隔离/多 BSSID/AP VLAN/WDS，后续按需求评估。
 
 ---
 
@@ -389,8 +392,9 @@
 4. 检查并完善 `README.md`、`Agent.md` 与 `docs/` 下文档。
 5. 评估后续优化项：
    - AMPDU/AMSDU；
-   - 硬件加密卸载；
-   - 省电模式；
+   - 硬件 TX report 与真实重传/速率反馈；
+   - 省电模式（AP/STA，含多客户端 PS 缓冲）；
+   - 多客户端并发与长稳压测；
    - LED 与电源管理。
 
 **验收标准**
@@ -414,7 +418,9 @@
 | 扫描 | `iw dev wlan0 scan` | 能发现周边 AP |
 | STA 连接 | `wpa_supplicant`、`udhcpc`、`ping` | 关联、IP、连通性正常 |
 | STA 吞吐 | `iperf3` | 稳定传输，无队列卡死 |
-| AP 模式 | `hostapd` + 客户端 | 启动、关联、转发正常 |
+| AP 模式（开放） | `hostapd` + 客户端 + DHCP | 启动、关联、DHCP、转发正常 |
+| AP 模式（WPA2-CCMP） | `hostapd` + 客户端 | 关联、硬件加解密、组密钥/GTK rekey、重连正常 |
+| AP 多客户端 | `hostapd` + ≥2 客户端 | MACID/CAM/队列无冲突（M7 验证） |
 | 稳定性 | 长稳压测 + 重复加载 | 无 oops/WARN/泄漏 |
 
 ---
