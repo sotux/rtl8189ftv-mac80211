@@ -6,12 +6,12 @@
 
 > 当前状态：**M0–M8 及 M9（AP 吞吐修复、现代加密兼容）已完成**——在 M8 AMPDU/硬件 TX report 基础上，M9 修复了导致 AP 吞吐极差的 SDIO/TX/RX 关键问题：TX 描述符不再对单播数据设置 `DISABLE_FB`，默认使用 mac80211 `minstrel_ht` 软件速率控制并正确填写 `USE_DRIVER_RATE`/`TX_RATE`/`SGI`/`RATE_ID`；SDIO TX 支持多帧聚合与 `rtl->wq` 高优先级工作队列；修正 `conf_tx` EDCA AIFS 时间编码与短/长 slot 重算；修复 RX 路径 `RX0_REQ_LEN` 读取与 C2H 描述符不携带 drvinfo/shift 的解析问题（后续 SDIO RX 中断/CMD53 优化见下）。A-MSDU/`SUPPORT_FAST_XMIT` 在 AP 实测中丢包偏高，M9 默认不再启用（仅保留 `SIGNAL_DBM` + `AMPDU_AGGREGATION`）。实板 AP 模式测试（主机内置 `wlp0s20f3`，1 m 左右，信道 11，拥挤 2.4 GHz 环境）双向 TCP 约 14–27 Mbps（较修复前板→主机约 0.9–1 Mbps 提升 15–20 倍），UDP 板→主机约 22 Mbps 且 0% 丢包；RX `drop=0 / invalid=0`，WPA2-CCMP，AP 运行中热卸载无 WARN/oops；`make clean && make` 无 warning/error，`checkpatch.pl` 通过。测试详情见 [docs/m9-test-report.md](./docs/m9-test-report.md)、[docs/m8-test-report.md](./docs/m8-test-report.md) 与 [docs/m7-test-report.md](./docs/m7-test-report.md)。当前仍不启用 AP/STA 省电、LED/电源管理；本板 eFuse 严重不完整（仅 18 字节物理数据、`0x11A` MAC 为 `0xff`），驱动在 eFuse MAC 无效时读取 U-Boot 通过 `local-mac-address` 传入的 DT MAC（本板为 `12:01:36:7c:3a:04`，由 H5 SID 经 U-Boot CRC32 生成），仅在 DT MAC 也不可用时才回退随机 MAC；crystal cap/TX 功率使用默认值。加密兼容性方面，驱动支持 WPA2/WPA3-SAE/OWE/过渡模式与 802.11w MFP，CCMP 数据走硬件 CAM，BIP 及 CCMP-256/GCMP/GCMP-256 回退 mac80211 软件（H5 AES/CCM/GCM/CMAC CE 加速）。
 >
-> 2026-12-22 进一步以 Realtek 2023 年 `v5.15.6`（`rtl8189FS_linux_v5.15.6-11-g51d21ab4e.20230207`）为参考同步了 SDIO 专用 MAC/BB/RF 初始化表、RF 带宽寄存器、spur/notch 校准、Beacon/Secondary CCA/MAC 寄存器、无效 eFuse 默认 TX 功率和 H2C 速率控制标志（`DISPT|DISRA`）。最新 NIC 固件已保存为仓库内 `firmware/rtl8189ftv_fw.bin`（v15.2，20874 字节），驱动优先加载 `rtlwifi/rtl8189ftv_fw.bin` 并回退 `rtlwifi/rtl8188fufw.bin`；实板 AP 验证显示固件下载成功、`survey` 正常、HT20 原始 TCP 吞吐约 22 Mbps（板→主机）/31 Mbps（主机→板）。
+> 2026-12-22 进一步以 Realtek 2023 年 `v5.15.6`（`rtl8189FS_linux_v5.15.6-11-g51d21ab4e.20230207`）为参考同步了 SDIO 专用 MAC/BB/RF 初始化表、RF 带宽寄存器、spur/notch 校准、Beacon/Secondary CCA/MAC 寄存器、无效 eFuse 默认 TX 功率和 H2C 速率控制标志（`DISPT|DISRA`）。最新 NIC 固件已保存为仓库内 `firmware/rtl8189ftv_fw.bin`（v15.2，20874 字节），驱动优先加载 `rtlwifi/rtl8189ftv_fw.bin` 并回退 `rtlwifi/rtl8188fufw.bin`；实板 AP 验证显示固件下载成功、`survey` 正常，HT20 原始 TCP 吞吐约 22 Mbps（板→主机）/31 Mbps（主机→板）。该参考源码的详细阅读摘要（固件/eFuse/SDIO/TX-RX 描述符/PHY 校准/寄存器速查）见 [docs/vendor-v5.15.6-reference.md](./docs/vendor-v5.15.6-reference.md)。
 >
 > 2026-12-22 SDIO RX 路径优化：`HISR` 与 `RX0_REQ_LEN` 改为单次 8 字节 CMD53 读取，`RX0_REQ_LEN` 改为单次 4 字节 CMD53 读取（不再依赖 CMD52 低字节为 0 的 workaround）；SDIO IRQ 在调度 `rx_work` 前屏蔽 `HIMR.RX_REQUEST`，worker 排空 RX FIFO 后再恢复，避免卡 DAT1 持续有效导致 `ksdioirqd` 忙等/中断风暴。实板验证 `mmc1` 为 50 MHz 4-bit high-speed（理论 200 Mbps），HT20 MCS7 链路下 UDP 约 29/25 Mbps（0% 丢包）、TCP 约 24/20–22 Mbps，OpenWrt 页面显示的 65/72 Mbps 是 802.11 PHY 速率而非 SDIO 速率；RX `drop=0`，`checkpatch` 通过。
 >
 > 2026-12-22 HT40 与稳定性修复：
-> - 修复 RF `0x18`（`RF_CHNLBW/MODE_AG`）写入：不能直接写 `center|BW` 覆盖 bits14..12 的预校准值，必须读-改-写保留高位；本板读回 HT20 为 `0x7c06`、HT40（主信道 6、中心 8）为 `0x7408`。RF `0x18` 的通道号最终写中心信道，但 vendor 的 spur/notch 校准与 TX 功率分组使用的是**主信道**（`phy_SwChnl8188F(current_channel)`，`rtl8xxxu` 同），此前误传中心信道会导致信道 6 HT40 跳过 2440 MHz spur notch。
+> - 修复 RF `0x18`（`RF_CHNLBW/MODE_AG`）写入：不能直接写 `center|BW` 覆盖 bits14..12 的预校准值，必须读-改-写保留高位；本板读回 HT20 为 `0x7c06`、HT40（主信道 6、中心 8）为 `0x7408`。关于 spur/notch 和 TX 功率用主信道还是中心信道，两个参考实现不同：v5.15.6 厂商 `set_channel_bwmode()` 把 `center_ch` 传给 HAL，因此其 `phy_SwChnl8188F()`（RF 0x18 + spur/notch）和 TX 功率分组均按**中心信道**；主线 `rtl8xxxu/8188f.c` 则用**主信道**做 spur/TX power、最后才把 RF 0x18 写成中心信道。当前驱动沿用 `rtl8xxxu` 顺序（主信道 spur/功率，最终 RF 中心信道）；两种顺序对信道 6 HT40（中心 8）会影响 spur notch 和功率组，详见 [docs/vendor-v5.15.6-reference.md](./docs/vendor-v5.15.6-reference.md) 7.1/14.2 节，后续需实板 A/B 验证。
 > - 移植 v5.15.6 的 8188F path-A TX/RX IQK，`ops_start()` 首次启动时执行并打印结果（本板 `candidate=0`，TX `0x109→0x2`，RX `0xf3→0x3`）。
 > - 验证过关闭 H2C `DISPT|DISRA` 改由固件 RA 选速：固件 RA 在干扰下会退化到低 MCS/6 Mbps legacy，HT20/HT40 吞吐反而下降；已保留 mac80211 `minstrel_ht` + `USE_DRIVER_RATE` 方案。
 > - 修复 OpenWrt 无线配置：本板 `1c10000.mmc` 与 `1c0f000.mmc` 的 `mmcN` 编号会随 probe 顺序互换，`/etc/config/wireless` 写死 `option path .../mmcN...` 会导致重启后找不到 radio 并自动生成重复 `radio1`。改用 `option macaddr '12:01:36:7c:3a:04'`（删除 `path` 和重复 `radio1`）后由 `find_phy`/`radio_exists` 稳定匹配。
@@ -445,8 +445,11 @@ ip addr add 192.168.50.1/24 dev wlan0
 
 ### 厂商驱动参考（只读，仅提取硬件操作）
 
+> 新版参考树 `../rtl8189FS_linux_v5.15.6-11-g51d21ab4e.20230207` 的完整阅读摘要见 [docs/vendor-v5.15.6-reference.md](./docs/vendor-v5.15.6-reference.md)。
+
 | 路径 | 提取内容 |
 | --- | --- |
+| `../rtl8189FS_linux_v5.15.6-11-g51d21ab4e.20230207/` | v5.15.6 8188F/RTL8189FS SDIO 完整厂商源码（以下摘要文档的来源） |
 | `../rtl8189ES_linux/hal/rtl8188f/rtl8188f_hal_init.c` | 固件下载、LLT 初始化、MAC/BB/RF 配置入口；AP Beacon/SEC_TYPE 相关位域 |
 | `../rtl8189ES_linux/hal/hal_com.c` | `rtw_sec_write_cam_ent()` / `rtw_sec_write_cam()` CAM 写入与轮询序列、AP 组密钥处理 |
 | `../rtl8189ES_linux/core/rtw_mlme_ext.c`、`core/rtw_ap.c` | 组密钥/单播密钥 CAM 地址选择、AP 模式 SEC_CFG 与 Beacon 控制流程 |
@@ -468,5 +471,7 @@ ip addr add 192.168.50.1/24 dev wlan0
 - [M7 测试报告](./docs/m7-test-report.md)：加载卸载、连续扫描、STA/AP 长稳、双客户端与优化评估记录。
 - [M8 测试报告](./docs/m8-test-report.md)：AMPDU/AMSDU 与硬件 TX report 实现、STA/AP 验证与已知限制。
 - [M9 测试报告](./docs/m9-test-report.md)：AP 吞吐极差根因修复（TX 描述符、速率控制、SDIO 批处理、EDCA、RX 长度/中断）、实测吞吐与回归。
+- [Realtek v5.15.6 源码参考](./docs/vendor-v5.15.6-reference.md)：`rtl8189FS_linux_v5.15.6-11-g51d21ab4e.20230207` 中与 RTL8188F/RTL8189FS SDIO 相关的固件、eFuse、初始化顺序、SDIO/CMD52-53、TX/RX 描述符、H2C/C2H、Beacon/CAM、PHY 信道/功率/校准与 survey 寄存器总结及与本驱动的差异清单。
+- [v5.15.6 对比改善清单](./docs/vendor-v5.15.6-improvements.md)：对照 v5.15.6 梳理的 P0/P1 缺陷与性能改进项（TX 状态/速率控制、RX 长度与 MAX_AMSDU、TX report、Beacon 轮询、HT40 主/中心信道、DIG/EDCCA/thermal、survey 等）及无需改动项和验证顺序。
 - [固件对比报告](./docs/firmware-comparison.md)：OpenWrt 上游、Realtek 旧厂商数组、Realtek v5.15.6（v15.2）与开源 open-rtl8188-fw 的功能与吞吐对比。
 - `docs/`：后续开发相关文档（设计说明、寄存器笔记、调试记录、测试报告、计划等）统一放在该目录下。
