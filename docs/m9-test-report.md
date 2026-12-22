@@ -134,3 +134,21 @@ AP：OpenWrt `hostapd`，SSID `Orange_Pi`，WPA2-CCMP，信道 11，HT20；客�
 - `make` 无 warning/error；`checkpatch.pl --no-tree -f` 检查全部修改文件：0 errors / 0 warnings / 0 checks。
 - 板端加载新模块，HT20 AP（信道 11）主机→板卡约 20.3 Mbit/s sender / 13.7 Mbit/s receiver，板卡→主机约 18.6 / 16.1 Mbit/s。
 - 切换 HT40 后 `iw dev` 显示 40MHz，双向可收发；不重载模块切回 HT20 后链路恢复 MCS7 20MHz，双向约 17.6 / 12.3 与 18.4 / 16.4 Mbit/s，`rx stop` 无 `invalid`/`drop`，无 WARN/oops，`signal` 保持 -28 dBm 左右。
+
+## 9. WiFi MAC 地址来源确认与 DT MAC 回退
+
+此前依据 RTL8189F eFuse（`0x11A` 为全 `0xff`）判断“板上无法取得 WiFi MAC”并不准确。进一步检查本板启动参数、设备树及 U-Boot / Linux / 厂商源码后确认：
+
+- H5 SID：`/sys/bus/nvmem/devices/sunxi-sid0/nvmem` 前 16 字节为 `01 00 c0 82 04 47 00 04 08 88 97 78 8f 05 32 18`，即 words `0x82c00001`、`0x04004704`、`0x78978808`、`0x1832058f`；对 words 1–3 计算 CRC32 得到 `0x367c3a04`。
+- U-Boot sunxi：上游 `board/sunxi/board.c` 的 `get_unique_sid()`/`setup_environment()` 与 `boot/fdt_support.c` 的 `fdt_fixup_ethernet()` 会为每个 `ethernetN` alias 生成 MAC（首字节 `(N<<4)|0x02`、第二字节 `sid[0]&0xff`、后四字节 CRC32），写入环境 `ethaddr`/`ethNaddr` 并 fixup DT 的 `mac-address`/`local-mac-address`。Orange Pi 官方 `orangepi-xunlong/u-boot-orangepi` 的 `board/sunxi/board.c` 也包含同一 `setup_environment()` 逻辑。
+- Linux DT：`sun50i-h5-orangepi-zero-plus.dts` 定义 `aliases { ethernet1 = &rtl8189ftv; }`，注释明确说明用于让 U-Boot 设置 mac-address；实板 `/proc/device-tree/soc/mmc@1c10000/wifi@1/local-mac-address` 为 `12:01:36:7c:3a:04`，与上述公式完全一致（eth0 为同一 SID 派生的 `02:01:36:7c:3a:04`）。
+- 参考实现：Realtek 厂商驱动 `core/rtw_ieee80211.c` 的 `rtw_macaddr_cfg()` 在 eFuse MAC 无效时也优先读取 `dev->of_node` 的 `local-mac-address`；Armbian build 仓库的 `config/boards/orangepizeroplus.csc` 使用主线 U-Boot，其 sunxi 内核补丁 `sunxi-addr` 同样体现 Allwinner 平台由 SoC SID 派生网络/WiFi/BT MAC 的惯例。
+
+修复：`platform/rtl8189ftv_efuse.c` 在 eFuse MAC 无效时调用 `device_get_mac_address(rtl->dev, ...)`（SDIO function 的 `of_node` 指向 `wifi@1`），有效则使用 DT MAC，仍无效才随机 MAC。实板验证输出：
+
+```text
+rtl8189ftv mmc1:0001:1: invalid eFuse MAC ff:ff:ff:ff:ff:ff, using device tree MAC 12:01:36:7c:3a:04
+rtl8189ftv mmc1:0001:1: mac80211 registered: MAC 12:01:36:7c:3a:04
+```
+
+AP 接口 `phy44-ap0` 的 MAC 为 `12:01:36:7c:3a:04`，与 SID 计算结果一致，重新加载模块后保持稳定。

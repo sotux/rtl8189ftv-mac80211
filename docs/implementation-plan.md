@@ -203,8 +203,8 @@
 
 **实现与验证记录**
 
-- 实现 `platform/rtl8189ftv_efuse.c`：SMIC `EFUSE_TEST[11]` 处理、`EFUSE_ACCESS=0x69` 解锁、物理字节读取、两级 header 解析到 512 字节 logical map；解析 `0x11A` MAC、`0x10` TX 功率、`0xB8` channel plan、`0xB9` crystal cap，无效 MAC 使用 `eth_random_addr()`。
-- 实板 eFuse 实际内容：物理 18 字节（section 0/1，`rtl_id=0x8129`），`0x11A` 为 `0xff`，驱动输出警告并回退随机 MAC；TX 功率采用默认值（CCK `0x22`、HT40 `0x27`，diff `-1`），crystal cap 默认 `0x20`，channel plan `0xff`。后续若需要稳定 MAC，应通过模块参数/平台数据/OpenWrt 配置注入，不要硬编码。
+- 实现 `platform/rtl8189ftv_efuse.c`：SMIC `EFUSE_TEST[11]` 处理、`EFUSE_ACCESS=0x69` 解锁、物理字节读取、两级 header 解析到 512 字节 logical map；解析 `0x11A` MAC、`0x10` TX 功率、`0xB8` channel plan、`0xB9` crystal cap；eFuse MAC 无效时优先 `device_get_mac_address()` 读取 DT `local-mac-address`，两者都无效才 `eth_random_addr()`。
+- 实板 eFuse 实际内容：物理 18 字节（section 0/1，`rtl_id=0x8129`），`0x11A` 为 `0xff`；OpenWrt 启动的 U-Boot 从 H5 SID 派生并在 `wifi@1` DT 节点写入 `local-mac-address=12:01:36:7c:3a:04`，驱动读取该 DT MAC 作为稳定地址，仅无 DT MAC 时随机；TX 功率采用默认值（CCK `0x22`、HT40 `0x27`，diff `-1`），crystal cap 默认 `0x20`，channel plan `0xff`。不要硬编码固定 MAC。
 - 实现 `platform/rtl8189ftv_mac.c`：移植 `rtl8xxxu` 的 `rtl8188f_mac_init_table`（101 项）、`rtl8189ftv_mac_init_queues()`（SDIO 三队列 page 分配、TX/RX 边界、`REG_TRXDMA_CTRL` 优先级、`PBP=0x11`、`RX_DRVINFO_SZ=4`、自动 LLT 轮询）。实板 LLT 初始化成功。
 - 实现 `platform/rtl8189ftv_phy.c`：移植 `rtl8xxxu` 的 PHY/AGC/RadioA 表（cut B 选择 `cut_b_radioa_init_table`）、RF 3-wire 读写、crystal cap、LC 校准、TX 功率、spur calibration、20/40 MHz 信道配置；cut B 初始化成功。
 - 实现 `wifi/mac80211/rtl8189ftv_ops.c`：注册 2.4 GHz 14 信道、HT20 SGI、1T1R MCS 0–7、可用天线 1T1R、STA/managed 模式，配置 `start` / `stop` / `config` / `add_interface` / `remove_interface` / `configure_filter` / `tx`（M3 仅占位，TX 在 M5 实现）及 mac80211 emulated chanctx 回调。注意 backports 6.18 的 `ieee80211_alloc_hw_nm()` 强制要求 `tx/start/stop/config/add_interface/remove_interface/configure_filter/wake_tx_queue`，且无自有 chanctx 实现时必须显式使用 `ieee80211_emulate_*_chanctx`。
@@ -213,7 +213,7 @@
 **风险与备注**
 
 - 不要同时盲抄厂商与 `rtl8xxxu` 的表；以 8188F SDIO 实板验证为准。
-- eFuse 读取失败时不要硬编码正式 MAC，仅记录警告并提供随机 MAC 兜底。
+- eFuse 读取失败时不要硬编码正式 MAC；优先使用 DT `local-mac-address`，仍无效时记录警告并提供随机 MAC 兜底。
 - 校准流程耗时与稳定性需实板观察，避免在原子上下文执行。
 - M3 的 `tx` / `wake_tx_queue` 为接口占位，实际 TX descriptor、队列发送与流控在 M5 完成；RX 在 M4 完成。
 

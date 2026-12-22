@@ -223,11 +223,36 @@ static s8 rtl8189ftv_sign_extend4(u8 val)
 	return (val & 0x08) ? (s8)(val | 0xf0) : (s8)val;
 }
 
+static void rtl8189ftv_efuse_select_mac(struct rtl8189ftv_dev *rtl)
+{
+	const u8 *efuse_mac = &rtl->efuse_map[RTL8189FTV_EFUSE_MAC_ADDR_OFFSET];
+	u8 dt_mac[ETH_ALEN];
+
+	if (is_valid_ether_addr(efuse_mac)) {
+		ether_addr_copy(rtl->mac_addr, efuse_mac);
+		return;
+	}
+
+	if (!device_get_mac_address(rtl->dev, (char *)dt_mac) &&
+	    is_valid_ether_addr(dt_mac)) {
+		dev_info(rtl->dev,
+			 "invalid eFuse MAC %pM, using device tree MAC %pM\n",
+			 efuse_mac, dt_mac);
+		ether_addr_copy(rtl->mac_addr, dt_mac);
+		return;
+	}
+
+	ether_addr_copy(rtl->mac_addr, efuse_mac);
+	dev_warn(rtl->dev,
+		 "invalid eFuse MAC %pM and no valid device tree MAC, using random address\n",
+		 rtl->mac_addr);
+	eth_random_addr(rtl->mac_addr);
+}
+
 static void rtl8189ftv_efuse_parse(struct rtl8189ftv_dev *rtl)
 {
 	const u8 *map = rtl->efuse_map;
 	u16 rtl_id = (u16)map[0] | ((u16)map[1] << 8);
-	const u8 *mac = &map[RTL8189FTV_EFUSE_MAC_ADDR_OFFSET];
 	const u8 *txpwr = &map[RTL8189FTV_EFUSE_TX_POWER_OFFSET];
 	u8 xtal;
 	int i;
@@ -235,12 +260,7 @@ static void rtl8189ftv_efuse_parse(struct rtl8189ftv_dev *rtl)
 	if (rtl_id != 0x8129)
 		dev_warn(rtl->dev, "unexpected efuse rtl_id 0x%04x\n", rtl_id);
 
-	ether_addr_copy(rtl->mac_addr, mac);
-	if (!is_valid_ether_addr(rtl->mac_addr)) {
-		dev_warn(rtl->dev, "invalid MAC %pM, using random address\n",
-			 rtl->mac_addr);
-		eth_random_addr(rtl->mac_addr);
-	}
+	rtl8189ftv_efuse_select_mac(rtl);
 
 	memcpy(rtl->cck_tx_power_index, txpwr,
 	       sizeof(rtl->cck_tx_power_index));

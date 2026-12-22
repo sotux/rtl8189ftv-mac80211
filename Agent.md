@@ -47,7 +47,7 @@
 - SDIO ID：`0x024c:0xF179`，厂商驱动 `driver_data = RTL8188F`。
 - 实板芯片识别（必须在上电后读取）：`REG_SYS_CFG=0x10441523`，`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R`。未上电时读取可能得到误导值（如 `0x4415xxxx`/`cut=A` 或 `0`）。
 - 固件：上游 `rtlwifi/rtl8188fufw.bin`（payload 20988 字节，ver `0x0004`）已在实板验证可下载；下载后 `MCUFWDL=0x070505c6`，`WINTINI_RDY` 置位。板上需手动放置到 `/lib/firmware/rtlwifi/`（OpenWrt 未启用固件包；由本驱动打包的固件镜像也可能自动加载 `rtl8189ftv` 但缺少该文件，需提前放入）。
-- 本板 eFuse：物理内容仅 18 字节（两个 section，logical map 0x000–0x00f，`rtl_id=0x8129`），`0x11A` MAC 地址为 `0xff`，channel plan/tx power/crystal 字段为空；驱动按规则警告并回退随机 MAC，TX 功率使用默认值（CCK `0x22`、HT40 `0x27`），crystal cap 默认 `0x20`。
+- 本板 eFuse：物理内容仅 18 字节（两个 section，logical map 0x000–0x00f，`rtl_id=0x8129`），`0x11A` MAC 地址为 `0xff`，channel plan/tx power/crystal 字段为空；驱动在 eFuse MAC 无效时读取 SDIO 设备 DT 节点的 `local-mac-address`（U-Boot sunxi 由 H5 SID CRC32 生成并写入，本板为 `12:01:36:7c:3a:04`；eth0 为 `02:01:36:7c:3a:04`），无 DT MAC 时才回退随机 MAC；TX 功率使用默认值（CCK `0x22`、HT40 `0x27`），crystal cap 默认 `0x20`。
 - SDIO RX/中断要点（M4 已验证）：
   - 本地寄存器：`SDIO_REG_HIMR=0x0014`、`HISR=0x0018`、`RX0_REQ_LEN=0x001C`（local device 0，偏移即 CMD52 地址）；HIMR 只需 `RX_REQUEST=BIT(0)`。
   - `sdio_claim_irq` 回调运行在 SDIO 核心线程中且 **host 已被 claim**，回调内不可调用会 `sdio_claim_host()` 的寄存器读写封装；M9 起回调中用 CMD52 读 `HISR` 并清除其状态位，**保持 `HIMR` 使能**（不写 HIMR=0，避免边沿丢失），随后 `queue_work(rtl->wq, &rx_work)`；worker 轮询 `RX0_REQ_LEN` 并读取 RX FIFO。`rx_stop`/cleanup 才写 `HIMR=0` 并 `cancel_work_sync`。
@@ -156,7 +156,7 @@ SDIO 初始化参考 `os_dep/linux/sdio_intf.c`：`sdio_enable_func()`、`sdio_s
 
 1. 上电序列：`rtl8188F_power_on_flow`（`Hal8188FPwrSeq.c`），解析器可参考 `hal/HalPwrSeqCmd.c` 简化实现。
 2. 固件下载并确认 MCU ready。
-3. eFuse 读取（逻辑映射 512 字节，`EFUSE_MAP_LEN_8188F`；寄存器 `REG_EFUSE_CTRL = 0x0030`、`REG_EFUSE_TEST = 0x0034`）：MAC 地址、RF 类型、TX 功率、crystal cap 等。
+3. eFuse 读取（逻辑映射 512 字节，`EFUSE_MAP_LEN_8188F`；寄存器 `REG_EFUSE_CTRL = 0x0030`、`REG_EFUSE_TEST = 0x0034`）：MAC 地址、RF 类型、TX 功率、crystal cap 等；eFuse MAC 无效时通过 `device_get_mac_address()` 读取 DT `mac-address`/`local-mac-address`（SDIO function 的 `of_node` 指向 `wifi@1`），最后才随机 MAC 兜底。
 4. MAC 表：`array_mp_8188f_mac_reg`（`hal/phydm/rtl8188f/halhwimg8188f_mac.c`）。
 5. BB 表：`array_mp_8188f_phy_reg`、`array_mp_8188f_agc_tab`（`halhwimg8188f_bb.c`）。
 6. RF 表：`array_mp_8188f_radioa`（`halhwimg8188f_rf.c`）。
@@ -382,7 +382,7 @@ iw dev wlan0 scan | head -50
 
 - **M1**：寄存器读回值与预期一致；重点看 `dmesg` 与 `/sys/bus/sdio/devices`。
 - **M2**：`dmesg` 打印固件版本、下载成功、`WINTINI_RDY`。
-- **M3**：`iw phy` 展示 2.4 GHz 信道与 HT 能力；本板 eFuse 无 MAC 时打印警告并回退随机地址；可添加 monitor 接口切换 1/11/6 并检查 `RF_MODE_AG` 读回值。
+- **M3**：`iw phy` 展示 2.4 GHz 信道与 HT 能力；本板 eFuse 无 MAC 时打印警告并回退 DT `local-mac-address`（无 DT MAC 才随机）；可添加 monitor 接口切换 1/11/6 并检查 `RF_MODE_AG` 读回值。
 - **M4**：`iw dev wlan0 scan` 能列出周边 AP；可加载 `debug=3` 观察 RX/IRQ 日志。
 - **M5**：`wpa_supplicant` 关联成功，`udhcpc` 获取 IP，`ping` 网关，`iperf3` 双向打流；可加载 `debug=7`（bit2）观察 TX 描述符/队列/关联日志。
 - **M8**：STA/AP 连接后确认 `agg_status` 中 TID 0 的 RX/TX BA 会话 active；`debug=12`（bit2+bit3）可观察 TX 聚合描述符与 C2H TX report；`debug=8` 在 `rmmod` 时输出 `frames/events/fail/timeouts/unmatched` 统计；A-MSDU 可在 TX 调试日志中观察大于 1518 字节的聚合帧。
@@ -410,7 +410,7 @@ insmod /tmp/rtl8189ftv.ko
 5. **SDIO 地址空间**：寄存器访问走 `0x1026`（IOREG），本地控制寄存器走 `0x1025`，TX/RX FIFO 分别走 `0x1031`–`0x1034`；地址转换错误通常表现为读回 `0xffffffff`/超时。
 6. **中断上下文不能休眠**：SDIO 收发涉及等待与锁，必须在进程上下文/工作队列中完成。
 7. **不要在所有测试中保留厂商驱动**：`8189fs` 与 `rtl8189ftv` 会同时匹配 `0x024c:0xF179`，必须先卸载旧驱动。
-8. **eFuse 可能未烧录或内容异常**：需要合理处理 MAC 地址无效的情况（使用随机 MAC 或提示用户），但不要硬编码固定 MAC 作为正式逻辑。
+8. **eFuse 可能未烧录或内容异常**：eFuse MAC 无效时优先读取 DT `local-mac-address`（U-Boot 由 SoC SID 生成，见 `rtw_macaddr_cfg` 的同类逻辑），两者都无效才随机 MAC 兜底；不要硬编码固定 MAC 作为正式逻辑。
 9. **不要在原子上下文休眠**：不要在 `ieee80211_ops` 原子回调中长时间 `msleep` 或等待；`config`、`bss_info_changed` 等通常可在可睡眠上下文，但 `tx` 可能来自原子上下文，硬件发送应避免阻塞等待。
 10. **构建产物清理**：不要把 `.ko`、`.o`、`.cmd`、`.mod.c` 等提交进仓库；`make clean` 必须清理干净。
 11. **不要改动 OpenWrt 与厂商目录**：需要固件时复制到板上或让用户修改 OpenWrt 配置，不要擅自改 `../rtl8189ES_linux` 或 `$HOME/projects/openwrt`。
