@@ -436,4 +436,5 @@ ip addr add 192.168.50.1/24 dev wlan0
 - [Agent.md](./Agent.md)：AI/开发者的实现约束、构建命令、验证清单与常见陷阱。
 - [实现计划](./docs/implementation-plan.md)：分阶段实现路线、测试矩阵与验收标准。
 - [M7 测试报告](./docs/m7-test-report.md)：加载卸载、连续扫描、STA/AP 长稳、双客户端与优化评估记录。
+- [固件对比报告](./docs/firmware-comparison.md)：OpenWrt 上游、Realtek 厂商源码数组与开源 open-rtl8188-fw 的功能与吞吐对比。
 - `docs/`：后续开发相关文档（设计说明、寄存器笔记、调试记录、测试报告、计划等）统一放在该目录下。
