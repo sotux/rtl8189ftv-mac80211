@@ -188,6 +188,19 @@ static u8 rtl8189ftv_tx_macid(struct ieee80211_tx_control *control)
 	return sta->macid;
 }
 
+static bool rtl8189ftv_tx_is_ht40(struct rtl8189ftv_dev *rtl)
+{
+	return rtl->hw->conf.chandef.width == NL80211_CHAN_WIDTH_40;
+}
+
+static u8 rtl8189ftv_tx_subchannel(struct rtl8189ftv_dev *rtl)
+{
+	if (!rtl8189ftv_tx_is_ht40(rtl) || !rtl->hw->conf.chandef.chan)
+		return 0;
+	return rtl->hw->conf.chandef.center_freq1 >
+	       rtl->hw->conf.chandef.chan->center_freq ? 2 : 1;
+}
+
 static bool rtl8189ftv_tx_is_special_data(struct sk_buff *skb,
 					  struct ieee80211_hdr *hdr)
 {
@@ -356,14 +369,17 @@ static int rtl8189ftv_tx_prepare(struct rtl8189ftv_dev *rtl,
 		if (txrate->idx >= 0) {
 			u32 hw_rate;
 
-			if (txrate->flags & IEEE80211_TX_RC_MCS)
+			if (txrate->flags & IEEE80211_TX_RC_MCS) {
 				hw_rate = 12 + txrate->idx;
-			else
+				if (txrate->flags & IEEE80211_TX_RC_40_MHZ_WIDTH)
+					dword5 |= BIT(5);
+				else
+					dword5 |= rtl8189ftv_tx_subchannel(rtl);
+			} else {
 				hw_rate = txrate->idx;
+			}
 			dword4 |= hw_rate & 0x7f;
 
-			if (txrate->flags & IEEE80211_TX_RC_40_MHZ_WIDTH)
-				dword5 |= BIT(5);
 			if (txrate->flags & IEEE80211_TX_RC_SHORT_GI)
 				dword5 |= BIT(4);
 			else if (!(txrate->flags & IEEE80211_TX_RC_MCS) &&
@@ -1057,14 +1073,15 @@ static int rtl8189ftv_tx_h2c_media_status(struct rtl8189ftv_dev *rtl,
 }
 
 static int rtl8189ftv_tx_h2c_rate_mask(struct rtl8189ftv_dev *rtl, u8 macid,
-				       u8 rate_id, u32 ramask, bool sgi)
+				       u8 rate_id, u32 ramask, bool sgi,
+				       bool ht40)
 {
 	u8 cmd[8] = {};
 
 	cmd[0] = RTL8189FTV_H2C_MACID_CFG;
 	cmd[1] = macid;
 	cmd[2] = (rate_id & 0x1f) | (sgi ? BIT(7) : 0);
-	cmd[3] = 0;
+	cmd[3] = ht40 ? BIT(0) : 0;
 	cmd[4] = ramask & 0xff;
 	cmd[5] = (ramask >> 8) & 0xff;
 	cmd[6] = (ramask >> 16) & 0xff;
@@ -1072,7 +1089,8 @@ static int rtl8189ftv_tx_h2c_rate_mask(struct rtl8189ftv_dev *rtl, u8 macid,
 	return rtl8189ftv_tx_h2c_cmd(rtl, cmd, sizeof(cmd));
 }
 
-static u8 rtl8189ftv_tx_rate_id(u32 ramask, bool ht)
+static u8 rtl8189ftv_tx_rate_id(struct rtl8189ftv_dev *rtl, u32 ramask,
+				bool ht)
 {
 	bool cck = ramask & 0xf;
 	bool ofdm = ramask & 0xf0;
@@ -1080,7 +1098,8 @@ static u8 rtl8189ftv_tx_rate_id(u32 ramask, bool ht)
 
 	if (ht && mcs) {
 		if (cck || ofdm)
-			return 3; /* BGN 20M 1SS */
+			return rtl8189ftv_tx_is_ht40(rtl) ?
+			       1 : 3; /* BGN 40M/20M 1SS */
 		return 5; /* GN 1SS */
 	}
 	if (cck && ofdm)
@@ -1483,12 +1502,13 @@ int rtl8189ftv_tx_bss_info(struct rtl8189ftv_dev *rtl,
 					 !!sta, vif->cfg.ap_addr, ramask, ht, sgi);
 			if (ramask) {
 				u8 rate_id =
-					rtl8189ftv_tx_rate_id(ramask, ht);
+					rtl8189ftv_tx_rate_id(rtl, ramask, ht);
 
 				rtl->rate_id = rate_id;
 				ret = rtl8189ftv_tx_h2c_rate_mask(rtl, 0,
 								  rate_id,
-								  ramask, sgi);
+								  ramask, sgi,
+								  rtl8189ftv_tx_is_ht40(rtl));
 				if (ret)
 					dev_warn(rtl->dev,
 						 "rate mask H2C failed: %d\n",
@@ -1687,10 +1707,11 @@ int rtl8189ftv_tx_sta_add(struct rtl8189ftv_dev *rtl,
 				     IEEE80211_HT_CAP_SGI_40);
 	}
 
-	rate_id = rtl8189ftv_tx_rate_id(ramask, ht_cap->ht_supported);
+	rate_id = rtl8189ftv_tx_rate_id(rtl, ramask, ht_cap->ht_supported);
 	sta_info->rate_id = rate_id;
 	ret = rtl8189ftv_tx_h2c_rate_mask(rtl, sta_info->macid, rate_id,
-					  ramask, sgi);
+					  ramask, sgi,
+					  rtl8189ftv_tx_is_ht40(rtl));
 	if (ret)
 		dev_warn(rtl->dev, "MACID rate mask H2C failed: %d\n", ret);
 	ret = rtl8189ftv_tx_h2c_media_status(rtl, sta_info->macid,

@@ -51,7 +51,10 @@ static struct ieee80211_supported_band rtl8189ftv_band_2ghz = {
 	.n_bitrates = ARRAY_SIZE(rtl8189ftv_2ghz_rates),
 	.ht_cap = {
 		.ht_supported = true,
-		.cap = IEEE80211_HT_CAP_SGI_20 | IEEE80211_HT_CAP_MAX_AMSDU,
+		.cap = IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
+		       IEEE80211_HT_CAP_SGI_20 |
+		       IEEE80211_HT_CAP_SGI_40 |
+		       IEEE80211_HT_CAP_MAX_AMSDU,
 		.ampdu_factor = IEEE80211_HT_MAX_AMPDU_16K,
 		.ampdu_density = IEEE80211_HT_MPDU_DENSITY_16,
 		.mcs = {

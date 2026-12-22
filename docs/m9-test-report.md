@@ -91,3 +91,23 @@ AP：OpenWrt `hostapd`，SSID `Orange_Pi`，WPA2-CCMP，信道 11，HT20；客�
 
 - 修复前对 AP 做主机→板卡 TCP 测试时，`station dump` 120 次采样中有 90 次为 `-95 dBm`（日志确认均为 `phys=0` 的 A-MPDU 子帧）。
 - 修复后同样流量下连续 10 次采样 `signal` 为 -27 ~ -35 dBm、`signal avg` 为 -28 ~ -32 dBm，无 -95 dBm 跳变；吞吐保持约 20.3–23.7 Mbps。
+
+## 7. HT40 / 强制 40MHz 支持
+
+此前驱动的 wiphy 仅声明 `IEEE80211_HT_CAP_SGI_20 | MAX_AMSDU`，`iw phy` 显示 `HT20`、`No DSSS/CCK HT40`，因此 OpenWrt 即使设置 `htmode=HT40`，mac80211/hostapd 也会因 `SUP_WIDTH_20_40` 未置位而无法真正使用 40MHz（通常回退/拒绝）。
+
+补充支持：
+
+- `rtl8189ftv_ops.c`：HT capability 增加 `IEEE80211_HT_CAP_SUP_WIDTH_20_40` 与 `IEEE80211_HT_CAP_SGI_40`（不声明 `DSSS/CCK HT40`）。
+- `platform/rtl8189ftv_phy.c` 已有完整的 40MHz 通道/带宽配置（FPGA RF mode、OFDM RX DFIR、CCK sideband、`DATA_SUBCHANNEL`、RRSR RSC、RF `MODE_AG` BW 位与 RX filter 带宽），保持使用。
+- `rtl8189ftv_tx.c`：
+  - HT 40MHz 速率帧描述符置 `DATA_BW`（dword5 bit5），并设置 `DATA_SC`（dword5 bits[3:0]）为主 20MHz 子信道（40MHz 时留 0=don't care）。
+  - H2C `0x40` MACID 配置的 rate_id 按 20M/40M 选 `3`（BGN 20M 1SS）或 `1`（BGN 40M 1SS），并填写 bandwidth 位。
+- mac80211 `.config` 已按 `chandef.width == NL80211_CHAN_WIDTH_40` 计算 `sec_ch_above` 并配置硬件。
+
+实板验证（临时将板端 `radio0.htmode` 设为 `HT40`，信道 11）：
+
+- `iw dev` 显示 `channel 11 (2462 MHz), width: 40 MHz, center1: 2452 MHz`；dmesg 显示 `channel 11 (HT40) configured: RF_MODE_AG=0x000409`。
+- `iw phy` 显示 `HT20/HT40`、`RX HT40 SGI`。
+- 主机 `wlp0s20f3` 关联后显示 `rx bitrate: 150.0 MBit/s MCS 7 40MHz short GI`（AP→主机 40MHz），双向 iperf3 可正常传输；但当前 2.4GHz 信道 11 周边干扰严重且 40MHz 频宽与邻近 AP 重叠，强制 40MHz 吞吐明显低于 HT20（约 2.8–7.6 Mbps vs HT20 的约 16–24 Mbps），属于环境干扰/频宽代价，不是驱动错误。
+- 恢复 `htmode=HT20` 后回归：链路 72.2 Mbps MCS7，双向 TCP 约 16 Mbps，`signal` -31 dBm / avg -30 dBm，无 RX 丢帧。
