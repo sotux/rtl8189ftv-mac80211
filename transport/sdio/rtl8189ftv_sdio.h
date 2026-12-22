@@ -40,6 +40,8 @@ int rtl8189ftv_sdio_local_write_raw(struct rtl8189ftv_dev *rtl, u16 offset,
 				    const void *buf, size_t len);
 int rtl8189ftv_sdio_read_rx_fifo(struct rtl8189ftv_dev *rtl, u32 seq,
 				 void *buf, size_t len);
+int rtl8189ftv_sdio_write_tx_fifo(struct rtl8189ftv_dev *rtl, u8 device_id,
+				  const void *buf, size_t len);
 int rtl8189ftv_sdio_claim_irq(struct rtl8189ftv_dev *rtl,
 			      void (*handler)(struct sdio_func *func));
 void rtl8189ftv_sdio_release_irq(struct rtl8189ftv_dev *rtl);

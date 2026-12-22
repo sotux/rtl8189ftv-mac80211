@@ -7,6 +7,7 @@
 #include "rtl8189ftv.h"
 #include "rtl8189ftv_phy.h"
 #include "rtl8189ftv_rx.h"
+#include "rtl8189ftv_tx.h"
 #include "rtl8189ftv_ops.h"
 
 static struct ieee80211_channel rtl8189ftv_2ghz_channels[] = {
@@ -63,8 +64,7 @@ static void rtl8189ftv_ops_tx(struct ieee80211_hw *hw,
 			      struct ieee80211_tx_control *control,
 			      struct sk_buff *skb)
 {
-	/* TX descriptor and queueing are implemented in M4. */
-	dev_kfree_skb_any(skb);
+	rtl8189ftv_tx_handler(hw, control, skb);
 }
 
 static int rtl8189ftv_ops_start(struct ieee80211_hw *hw)
@@ -90,6 +90,7 @@ static int rtl8189ftv_ops_start(struct ieee80211_hw *hw)
 	}
 
 	rtl8189ftv_rx_start(rtl);
+	rtl8189ftv_tx_start(rtl);
 	return 0;
 }
 
@@ -97,6 +98,7 @@ static void rtl8189ftv_ops_stop(struct ieee80211_hw *hw, bool suspend)
 {
 	struct rtl8189ftv_dev *rtl = hw->priv;
 
+	rtl8189ftv_tx_stop(rtl);
 	rtl8189ftv_rx_stop(rtl);
 	dev_info(rtl->dev, "mac80211 stop%s\n", suspend ? " (suspend)" : "");
 }
@@ -104,12 +106,17 @@ static void rtl8189ftv_ops_stop(struct ieee80211_hw *hw, bool suspend)
 static int rtl8189ftv_ops_add_interface(struct ieee80211_hw *hw,
 					struct ieee80211_vif *vif)
 {
-	return 0;
+	struct rtl8189ftv_dev *rtl = hw->priv;
+
+	return rtl8189ftv_tx_set_interface(rtl, vif);
 }
 
 static void rtl8189ftv_ops_remove_interface(struct ieee80211_hw *hw,
 					    struct ieee80211_vif *vif)
 {
+	struct rtl8189ftv_dev *rtl = hw->priv;
+
+	rtl8189ftv_tx_clear_interface(rtl, vif);
 }
 
 static int rtl8189ftv_ops_config(struct ieee80211_hw *hw, int radio_idx,
@@ -163,9 +170,66 @@ static void rtl8189ftv_ops_sw_scan_complete(struct ieee80211_hw *hw,
 		dev_info(rtl->dev, "sw scan complete\n");
 }
 
-static void rtl8189ftv_ops_wake_tx_queue(struct ieee80211_hw *hw,
-					 struct ieee80211_txq *txq)
+static void rtl8189ftv_ops_bss_info_changed(struct ieee80211_hw *hw,
+					    struct ieee80211_vif *vif,
+					    struct ieee80211_bss_conf *info,
+					    u64 changed)
 {
+	struct rtl8189ftv_dev *rtl = hw->priv;
+	int ret;
+
+	ret = rtl8189ftv_tx_bss_info(rtl, vif, info, changed);
+	if (ret)
+		dev_warn(rtl->dev,
+			 "bss_info_changed (0x%llx) failed: %d\n",
+			 changed, ret);
+}
+
+static int rtl8189ftv_ops_conf_tx(struct ieee80211_hw *hw,
+				  struct ieee80211_vif *vif,
+				  unsigned int link_id, u16 queue,
+				  const struct ieee80211_tx_queue_params *params)
+{
+	struct rtl8189ftv_dev *rtl = hw->priv;
+
+	return rtl8189ftv_tx_conf_tx(rtl, queue, params);
+}
+
+static int rtl8189ftv_ops_sta_add(struct ieee80211_hw *hw,
+				  struct ieee80211_vif *vif,
+				  struct ieee80211_sta *sta)
+{
+	struct rtl8189ftv_dev *rtl = hw->priv;
+
+	return rtl8189ftv_tx_sta_add(rtl, vif, sta);
+}
+
+static int rtl8189ftv_ops_sta_remove(struct ieee80211_hw *hw,
+				     struct ieee80211_vif *vif,
+				     struct ieee80211_sta *sta)
+{
+	struct rtl8189ftv_dev *rtl = hw->priv;
+
+	return rtl8189ftv_tx_sta_remove(rtl, vif, sta);
+}
+
+static int rtl8189ftv_ops_set_rts_threshold(struct ieee80211_hw *hw,
+					    int radio_idx, u32 value)
+{
+	struct rtl8189ftv_dev *rtl = hw->priv;
+
+	if (value > 2347 && value != (u32)-1)
+		return -EINVAL;
+
+	rtl->rts_threshold = value;
+	return 0;
+}
+
+static int rtl8189ftv_ops_ampdu_action(struct ieee80211_hw *hw,
+				       struct ieee80211_vif *vif,
+				       struct ieee80211_ampdu_params *params)
+{
+	return -EOPNOTSUPP;
 }
 
 const struct ieee80211_ops rtl8189ftv_ops = {
@@ -180,7 +244,13 @@ const struct ieee80211_ops rtl8189ftv_ops = {
 	.remove_interface = rtl8189ftv_ops_remove_interface,
 	.config = rtl8189ftv_ops_config,
 	.configure_filter = rtl8189ftv_ops_configure_filter,
-	.wake_tx_queue = rtl8189ftv_ops_wake_tx_queue,
+	.bss_info_changed = rtl8189ftv_ops_bss_info_changed,
+	.conf_tx = rtl8189ftv_ops_conf_tx,
+	.sta_add = rtl8189ftv_ops_sta_add,
+	.sta_remove = rtl8189ftv_ops_sta_remove,
+	.set_rts_threshold = rtl8189ftv_ops_set_rts_threshold,
+	.ampdu_action = rtl8189ftv_ops_ampdu_action,
+	.wake_tx_queue = ieee80211_handle_wake_tx_queue,
 	.sw_scan_start = rtl8189ftv_ops_sw_scan_start,
 	.sw_scan_complete = rtl8189ftv_ops_sw_scan_complete,
 };
@@ -192,11 +262,13 @@ int rtl8189ftv_wifi_register(struct rtl8189ftv_dev *rtl)
 
 	hw->queues = 4;
 	hw->extra_tx_headroom = 40;
+	hw->sta_data_size = sizeof(struct rtl8189ftv_sta);
 	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
 	hw->wiphy->available_antennas_tx = 1;
 	hw->wiphy->available_antennas_rx = 1;
 	hw->wiphy->bands[NL80211_BAND_2GHZ] = &rtl8189ftv_band_2ghz;
 	hw->wiphy->rts_threshold = 2347;
+	rtl->rts_threshold = hw->wiphy->rts_threshold;
 
 	SET_IEEE80211_DEV(hw, rtl->dev);
 	SET_IEEE80211_PERM_ADDR(hw, rtl->mac_addr);

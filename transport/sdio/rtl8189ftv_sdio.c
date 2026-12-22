@@ -16,6 +16,7 @@
 #include "rtl8189ftv_mac.h"
 #include "rtl8189ftv_phy.h"
 #include "rtl8189ftv_rx.h"
+#include "rtl8189ftv_tx.h"
 #include "rtl8189ftv_ops.h"
 
 #define RTL8189FTV_SDIO_LOCAL_DEVICE_ID	0
@@ -393,7 +394,10 @@ int rtl8189ftv_sdio_local_read(struct rtl8189ftv_dev *rtl, u16 offset,
 	int err;
 
 	sdio_claim_host(rtl->func);
-	err = rtl8189ftv_sdio_local_read_raw(rtl, offset, buf, len);
+	if (len >= 4 && !(offset & 3) && !(len & 3))
+		err = sdio_memcpy_fromio(rtl->func, buf, offset, len);
+	else
+		err = rtl8189ftv_sdio_local_read_raw(rtl, offset, buf, len);
 	sdio_release_host(rtl->func);
 
 	if (err)
@@ -408,7 +412,10 @@ int rtl8189ftv_sdio_local_write(struct rtl8189ftv_dev *rtl, u16 offset,
 	int err;
 
 	sdio_claim_host(rtl->func);
-	err = rtl8189ftv_sdio_local_write_raw(rtl, offset, buf, len);
+	if (len >= 4 && !(offset & 3) && !(len & 3))
+		err = sdio_memcpy_toio(rtl->func, offset, (void *)buf, len);
+	else
+		err = rtl8189ftv_sdio_local_write_raw(rtl, offset, buf, len);
 	sdio_release_host(rtl->func);
 
 	if (err)
@@ -441,6 +448,40 @@ int rtl8189ftv_sdio_read_rx_fifo(struct rtl8189ftv_dev *rtl, u32 seq,
 		dev_err(rtl->dev,
 			"rx fifo read seq %u len %zu (readlen %u) failed: %d\n",
 			seq & 0x3, len, readlen, err);
+	return err;
+}
+
+int rtl8189ftv_sdio_write_tx_fifo(struct rtl8189ftv_dev *rtl, u8 device_id,
+				  const void *buf, size_t len)
+{
+	u32 ftaddr;
+	u32 writelen;
+	u32 fifo_len;
+	int err;
+
+	if (!len)
+		return 0;
+
+	if (device_id < RTL8189FTV_SDIO_TX_HIQ_DEVICE_ID ||
+	    device_id > RTL8189FTV_SDIO_TX_LOQ_DEVICE_ID)
+		return -EINVAL;
+
+	fifo_len = (len + 3) & ~3U;
+	if (fifo_len > RTL8189FTV_SDIO_BLOCK_SIZE)
+		writelen = round_up(fifo_len, RTL8189FTV_SDIO_BLOCK_SIZE);
+	else
+		writelen = fifo_len;
+
+	ftaddr = ((u32)device_id << 13) | ((fifo_len >> 2) & 0x1fff);
+
+	sdio_claim_host(rtl->func);
+	err = sdio_memcpy_toio(rtl->func, ftaddr, (void *)buf, writelen);
+	sdio_release_host(rtl->func);
+
+	if (err)
+		dev_err(rtl->dev,
+			"tx fifo write dev %u len %zu (fifo_len %u writelen %u) failed: %d\n",
+			device_id, len, fifo_len, writelen, err);
 	return err;
 }
 
@@ -588,16 +629,28 @@ static int rtl8189ftv_probe(struct sdio_func *func,
 		goto err_power_off;
 	}
 
+	ret = rtl8189ftv_mac_init_tx(rtl);
+	if (ret) {
+		dev_err(&func->dev, "TX MAC init failed: %d\n", ret);
+		goto err_power_off;
+	}
+
 	ret = rtl8189ftv_rx_init(rtl);
 	if (ret) {
 		dev_err(&func->dev, "RX init failed: %d\n", ret);
 		goto err_power_off;
 	}
 
+	ret = rtl8189ftv_tx_init(rtl);
+	if (ret) {
+		dev_err(&func->dev, "TX init failed: %d\n", ret);
+		goto err_rx_cleanup;
+	}
+
 	ret = rtl8189ftv_wifi_register(rtl);
 	if (ret) {
 		dev_err(&func->dev, "mac80211 registration failed: %d\n", ret);
-		goto err_rx_cleanup;
+		goto err_tx_cleanup;
 	}
 
 	sdio_set_drvdata(func, rtl);
@@ -606,6 +659,8 @@ static int rtl8189ftv_probe(struct sdio_func *func,
 
 	return 0;
 
+err_tx_cleanup:
+	rtl8189ftv_tx_cleanup(rtl);
 err_rx_cleanup:
 	rtl8189ftv_rx_cleanup(rtl);
 err_power_off:
@@ -634,6 +689,7 @@ static void rtl8189ftv_remove(struct sdio_func *func)
 	if (rtl) {
 		hw = rtl->hw;
 		rtl8189ftv_wifi_unregister(rtl);
+		rtl8189ftv_tx_cleanup(rtl);
 		rtl8189ftv_rx_cleanup(rtl);
 		rtl8189ftv_power_off(rtl);
 

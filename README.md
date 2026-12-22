@@ -4,7 +4,7 @@
 
 本项目的目标是用一个可独立编译、可热加载的 Out-of-Tree 内核模块，替换 Realtek 专有驱动 `rtl8189fs`（源码位于 [`../rtl8189ES_linux`](../rtl8189ES_linux)）。驱动只负责硬件相关部分，802.11 状态机、扫描、认证、关联、速率控制等交给内核 `mac80211` 子系统完成。
 
-> 当前状态：**M4 已完成**——在 M3 基础上实现了 SDIO 中断注册、RX FIFO 读取、24 字节 RX descriptor 解析、driver info/PHY status 解析、C2H 分流、`ieee80211_rx_irqsafe()` 上报、RX 过滤与 `sw_scan_start` / `sw_scan_complete`。实板（OpenWrt 25.12.7 / Linux 6.12.122）上 `iw dev wlan0 scan` 稳定发现周边 23–27 个 2.4 GHz BSS，连续 3 次扫描/加载循环和 5 次 `insmod` / `rmmod` 循环无 WARN/oops，接口处于 up 状态时直接 `rmmod` 也能正确停止并释放中断。本板 eFuse 仅含 18 字节物理数据且 `0x11A` MAC 为 `0xff`，驱动按计划发出警告并回退随机 MAC，crystal cap/TX 功率使用默认值。`checkpatch.pl` 通过。下一步为 M5（TX 路径与 STA 模式）。
+> 当前状态：**M5 已完成**——在 M4 RX 路径与扫描基础上实现了 40 字节 TX descriptor、SDIO TX FIFO 写入、TX 页/OQT 流控、H2C 命令、STA 管理与 WPA2 软件加密路径。实板（OpenWrt 25.12.7 / Linux 6.12.122）上可完成扫描、WPA2 关联、DHCP、ping 与 iperf3 双向传输；在主机 2.4 GHz AP（信道 13、20 MHz、约 -27 dBm）实测板卡→主机 UDP 12.9 Mbps / TCP 10.3 Mbps，主机→板卡 UDP 10.2 Mbps / TCP 10.1 Mbps，AP 侧双向链路速率 72.2 Mbps（MCS7 short GI）。接口 up 时直接 `rmmod` 可正确停止 TX/RX、释放工作队列与 SDIO 中断，无 WARN/oops。首期不启用 AMPDU/AMSDU、硬件加密和硬件 TX report，详见 [docs/implementation-plan.md](./docs/implementation-plan.md) 的 M5 记录。本板 eFuse 仅含 18 字节物理数据且 `0x11A` MAC 为 `0xff`，驱动按计划发出警告并回退随机 MAC，crystal cap/TX 功率使用默认值。下一步为 M6（AP 模式与加密）。
 > 后续所有实现与验证约定见 [Agent.md](./Agent.md)，详细计划见 [docs/implementation-plan.md](./docs/implementation-plan.md)。
 
 ---
@@ -155,7 +155,8 @@ rtl8189ftv-mac80211/
 │   └── mac80211/
 │       ├── rtl8189ftv_ops.c  # ieee80211_ops（M3–M6）
 │       ├── rtl8189ftv_rx.c   # RX 中断/工作队列、descriptor 解析（M4）
-│       └── rtl8189ftv_tx.c   # TX 描述符与发送（M5，待实现）
+│       ├── rtl8189ftv_tx.h   # TX/STA 接口声明
+│       └── rtl8189ftv_tx.c   # TX 描述符、队列流控、H2C、STA 管理（M5）
 ├── docs/
 ├── Makefile
 ├── Kbuild
@@ -262,7 +263,7 @@ make -C $KDIR \
   modules
 ```
 
-当前 `Kbuild`（M4 状态）：
+当前 `Kbuild`（M5 状态）：
 
 ```make
 ccflags-y += -I$(src)/core -I$(src)/transport/sdio -I$(src)/firmware \
@@ -277,7 +278,8 @@ rtl8189ftv-y := core/rtl8189ftv_core.o \
 		platform/rtl8189ftv_mac.o \
 		platform/rtl8189ftv_phy.o \
 		wifi/mac80211/rtl8189ftv_ops.o \
-		wifi/mac80211/rtl8189ftv_rx.o
+		wifi/mac80211/rtl8189ftv_rx.o \
+		wifi/mac80211/rtl8189ftv_tx.o
 ```
 
 `NOSTDINC_FLAGS` 与 `KBUILD_EXTRA_SYMBOLS` 的设置可直接类比 OpenWrt 的 `package/kernel/rtl8812au-ct/Makefile`。后续若集成进 OpenWrt，再增加 `KernelPackage` 定义即可，不影响本地秒级迭代。
@@ -325,7 +327,7 @@ ip link set wlan0 up
 iw dev wlan0 scan | head -50
 ```
 
-调试时可加载 `insmod /tmp/rtl8189ftv.ko debug=3`（bit0：RX 帧信息，bit1：中断/HISR/HIMR 信息）；默认 `debug=0` 不输出逐帧日志。
+调试时可加载 `insmod /tmp/rtl8189ftv.ko debug=7`（bit0：RX 帧信息，bit1：中断/HISR/HIMR 信息，bit2：TX 描述符/队列/关联信息）；默认 `debug=0` 不输出逐帧日志。
 
 基础功能验证建议：
 
@@ -339,6 +341,8 @@ udhcpc -i wlan0
 hostapd /etc/hostapd.conf
 ```
 
+> 若板端 `/etc/config/wireless` 存在由 `netifd` 管理的 `radio0`，开机/`wifi reload` 时可能自动创建或移除 `wlan0` 并干扰手动测试；可临时 `uci set wireless.radio0.disabled=1 && uci commit wireless && wifi reload`，测试后恢复。当前仓库固件镜像默认未带 `rtl8188fufw.bin` 时，需先放入 `/lib/firmware/rtlwifi/`。
+
 ---
 
 ## 8. 开发里程碑
@@ -350,7 +354,7 @@ hostapd /etc/hostapd.conf
 | M2 | 已完成 | 上电序列与固件下载 | MCU 启动成功，`WINTINI_RDY` 置位，无超时 |
 | M3 | 已完成 | eFuse 解析、MAC/BB/RF 初始化与校准 | 读出有效 MAC 地址、RF 类型；信道/功率可配置 |
 | M4 | 已完成 | RX 路径与中断处理 | 能收到管理帧并交给 mac80211（scan 有结果） |
-| M5 | 待开始 | TX 路径、STA 模式 | 能扫描、关联、DHCP 并传输数据 |
+| M5 | 已完成 | TX 路径、STA 模式、H2C 与软件加密 | WPA2 关联、DHCP、ping、iperf3 双向传输通过 |
 | M6 | 待开始 | AP 模式、加密与稳定性 | hostapd 正常启动，客户端可关联并打流 |
 | M7 | 待开始 | 电源管理、性能与清理 | 吞吐稳定，卸载/重载无泄漏，`checkpatch` 通过 |
 

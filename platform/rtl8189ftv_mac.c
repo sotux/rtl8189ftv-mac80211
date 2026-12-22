@@ -217,3 +217,263 @@ int rtl8189ftv_mac_init_queues(struct rtl8189ftv_dev *rtl)
 		 RTL8189FTV_TX_PAGE_NUM_NPQ, page_num_pubq);
 	return 0;
 }
+
+#define RTL8189FTV_REG_GPIO_MUXCFG		0x0040
+#define RTL8189FTV_REG_FWHW_TXQ_CTRL		0x0420
+#define RTL8189FTV_REG_HWSEQ_CTRL		0x0423
+#define RTL8189FTV_REG_RESPONSE_RATE_SET	0x0440
+#define RTL8189FTV_REG_RETRY_LIMIT		0x042a
+#define RTL8189FTV_REG_RARFRC			0x0438
+#define RTL8189FTV_REG_DARFRC			0x0430
+#define RTL8189FTV_REG_FAST_EDCA_CTRL		0x0460
+#define RTL8189FTV_REG_BAR_MODE_CTRL		0x04cc
+#define RTL8189FTV_REG_CAM_CMD			0x0670
+#define RTL8189FTV_REG_PKT_VO_VI_LIFE_TIME	0x04c0
+#define RTL8189FTV_REG_PKT_BE_BK_LIFE_TIME	0x04c2
+#define RTL8189FTV_REG_EDCA_BE_PARAM		0x0508
+#define RTL8189FTV_REG_EDCA_BK_PARAM		0x050c
+#define RTL8189FTV_REG_EDCA_VI_PARAM		0x0504
+#define RTL8189FTV_REG_EDCA_VO_PARAM		0x0500
+#define RTL8189FTV_REG_BEACON_TCFG		0x0510
+#define RTL8189FTV_REG_SIFS_CCK			0x0514
+#define RTL8189FTV_REG_SIFS_OFDM		0x0516
+#define RTL8189FTV_REG_SLOT			0x051b
+#define RTL8189FTV_REG_TBTT_PROHIBIT		0x0540
+#define RTL8189FTV_REG_BEACON_DMA_TIME		0x0559
+#define RTL8189FTV_REG_BEACON_CTRL		0x0550
+#define RTL8189FTV_REG_MAC_SPEC_SIFS		0x063a
+#define RTL8189FTV_REG_SPEC_SIFS		0x0428
+#define RTL8189FTV_REG_ACKTO			0x0640
+#define RTL8189FTV_REG_NAV_UPPER		0x0652
+#define RTL8189FTV_REG_HMTFR			0x01cc
+#define RTL8189FTV_REG_AMPDU_MAX_TIME		0x0456
+#define RTL8189FTV_REG_HT_SINGLE_AMPDU		0x04c7
+#define RTL8189FTV_REG_MAX_AGGR_NUM		0x04ca
+#define RTL8189FTV_REG_ARFR0			0x0444
+#define RTL8189FTV_REG_ARFR1			0x044c
+#define RTL8189FTV_REG_PIFS			0x0512
+#define RTL8189FTV_REG_RX_PKT_LIMIT		0x060c
+#define RTL8189FTV_REG_USTIME_TSF		0x055c
+#define RTL8189FTV_REG_USTIME_EDCA		0x0638
+#define RTL8189FTV_SDIO_REG_TX_CTRL		0x0000
+
+#define RTL8189FTV_RESPONSE_RATE_BITMAP_ALL	0xfffff
+#define RTL8189FTV_RESPONSE_RATE_RRSR_CCK_1M	0x000ffff1
+#define RTL8189FTV_FWHW_TXQ_CTRL_AMPDU_RETRY	BIT(7)
+#define RTL8189FTV_FWHW_TXQ_CTRL_MGMT_ACK	BIT(12)
+#define RTL8189FTV_BEACON_DISABLE_TSF_UPDATE	BIT(4)
+#define RTL8189FTV_CAM_CMD_POLLING		BIT(31)
+#define RTL8189FTV_CAM_CMD_INVALIDATE		BIT(30)
+#define RTL8189FTV_NAV_UPPER_UNIT		128
+#define RTL8189FTV_GPIO_MUXCFG_IO_SEL_ENBT	BIT(5)
+
+int rtl8189ftv_mac_init_tx(struct rtl8189ftv_dev *rtl)
+{
+	u8 tx_ctrl[4];
+	u32 val32;
+	u8 val8;
+	int ret;
+
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_HMTFR, 0x0f);
+	if (ret)
+		return ret;
+
+	ret = rtl8189ftv_sdio_local_read(rtl, RTL8189FTV_SDIO_REG_TX_CTRL,
+					 tx_ctrl, sizeof(tx_ctrl));
+	if (ret)
+		return ret;
+	val32 = tx_ctrl[0] | (tx_ctrl[1] << 8) | (tx_ctrl[2] << 16) |
+		(tx_ctrl[3] << 24);
+	val32 &= 0x0000fff8;
+	tx_ctrl[0] = val32 & 0xff;
+	tx_ctrl[1] = (val32 >> 8) & 0xff;
+	tx_ctrl[2] = (val32 >> 16) & 0xff;
+	tx_ctrl[3] = (val32 >> 24) & 0xff;
+	ret = rtl8189ftv_sdio_local_write(rtl, RTL8189FTV_SDIO_REG_TX_CTRL,
+					  tx_ctrl, sizeof(tx_ctrl));
+	if (ret)
+		return ret;
+
+	ret = rtl8189ftv_sdio_read32(rtl, RTL8189FTV_REG_RESPONSE_RATE_SET,
+				     &val32);
+	if (ret)
+		return ret;
+	val32 &= ~RTL8189FTV_RESPONSE_RATE_BITMAP_ALL;
+	val32 |= RTL8189FTV_RESPONSE_RATE_RRSR_CCK_1M;
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_RESPONSE_RATE_SET,
+				      val32);
+	if (ret)
+		return ret;
+
+	ret = rtl8189ftv_sdio_write16(rtl, RTL8189FTV_REG_SPEC_SIFS, 0x100a);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write16(rtl, RTL8189FTV_REG_MAC_SPEC_SIFS,
+				      0x100a);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write16(rtl, RTL8189FTV_REG_SIFS_CCK, 0x100a);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write16(rtl, RTL8189FTV_REG_SIFS_OFDM, 0x100a);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write16(rtl, RTL8189FTV_REG_RETRY_LIMIT,
+				      0x0303);
+	if (ret)
+		return ret;
+
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_EDCA_BE_PARAM,
+				      0x005ea42b);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_EDCA_BK_PARAM,
+				      0x0000a44f);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_EDCA_VI_PARAM,
+				      0x005ea324);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_EDCA_VO_PARAM,
+				      0x002fa226);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_USTIME_EDCA, 0x28);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_USTIME_TSF, 0x28);
+	if (ret)
+		return ret;
+
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_DARFRC, 0x00000000);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_DARFRC + 4,
+				      0x10080404);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_RARFRC, 0x04030201);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_RARFRC + 4,
+				      0x08070605);
+	if (ret)
+		return ret;
+
+	ret = rtl8189ftv_sdio_read32(rtl, RTL8189FTV_REG_FWHW_TXQ_CTRL,
+				     &val32);
+	if (ret)
+		return ret;
+	val32 &= ~RTL8189FTV_FWHW_TXQ_CTRL_AMPDU_RETRY;
+	val32 |= RTL8189FTV_FWHW_TXQ_CTRL_MGMT_ACK;
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_FWHW_TXQ_CTRL,
+				      val32);
+	if (ret)
+		return ret;
+
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_ACKTO, 0x40);
+	if (ret)
+		return ret;
+
+	ret = rtl8189ftv_sdio_write16(rtl, RTL8189FTV_REG_BEACON_CTRL,
+				      RTL8189FTV_BEACON_DISABLE_TSF_UPDATE |
+				      (RTL8189FTV_BEACON_DISABLE_TSF_UPDATE << 8));
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write16(rtl, RTL8189FTV_REG_TBTT_PROHIBIT,
+				      0x6404);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_BEACON_DMA_TIME, 2);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write16(rtl, RTL8189FTV_REG_BEACON_TCFG, 0x660f);
+	if (ret)
+		return ret;
+
+	ret = rtl8189ftv_sdio_write16(rtl, RTL8189FTV_REG_PKT_VO_VI_LIFE_TIME,
+				      0x0400);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write16(rtl, RTL8189FTV_REG_PKT_BE_BK_LIFE_TIME,
+				      0x0400);
+	if (ret)
+		return ret;
+
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_HWSEQ_CTRL, 0xff);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_BAR_MODE_CTRL,
+				      0x0201ffff);
+	if (ret)
+		return ret;
+
+	ret = rtl8189ftv_sdio_read8(rtl, RTL8189FTV_REG_HT_SINGLE_AMPDU,
+				    &val8);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_HT_SINGLE_AMPDU,
+				     val8 | BIT(7));
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_RX_PKT_LIMIT, 0x18);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_MAX_AGGR_NUM, 0x1f);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_AMPDU_MAX_TIME,
+				     0x70);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_PIFS, 0x00);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_ARFR0, 0x00000010);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_ARFR0 + 4,
+				      0xfffff000);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_ARFR1, 0x00000010);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_ARFR1 + 4,
+				      0x003ff000);
+	if (ret)
+		return ret;
+
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_CAM_CMD,
+				      RTL8189FTV_CAM_CMD_POLLING |
+				      RTL8189FTV_CAM_CMD_INVALIDATE);
+	if (ret)
+		return ret;
+
+	val8 = (30000 + RTL8189FTV_NAV_UPPER_UNIT - 1) /
+	       RTL8189FTV_NAV_UPPER_UNIT;
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_NAV_UPPER, val8);
+	if (ret)
+		return ret;
+
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_FAST_EDCA_CTRL,
+				      0x03086666);
+	if (ret)
+		return ret;
+
+	ret = rtl8189ftv_sdio_read8(rtl, RTL8189FTV_REG_GPIO_MUXCFG, &val8);
+	if (ret)
+		return ret;
+	val8 &= ~RTL8189FTV_GPIO_MUXCFG_IO_SEL_ENBT;
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_GPIO_MUXCFG, val8);
+	if (ret)
+		return ret;
+
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_SLOT, 20);
+	if (ret)
+		return ret;
+
+	dev_info(rtl->dev, "TX MAC/EDCA initialized\n");
+	return 0;
+}

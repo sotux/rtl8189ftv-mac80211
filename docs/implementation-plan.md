@@ -2,7 +2,7 @@
 
 本文档规划 RTL8189FTV（RTL8188F SDIO）原生 `mac80211` 驱动的实现路线。背景、硬件参数、构建环境和硬性约束见 [README.md](../README.md) 与 [Agent.md](../Agent.md)。
 
-当前状态：**M0、M1、M2、M3、M4 已完成并验证**（构建骨架、SDIO 寄存器读写/芯片识别、上电序列与固件下载、eFuse 与 MAC/BB/RF/信道初始化、mac80211 注册、RX 路径与扫描）——下一步进入 M5。
+当前状态：**M0、M1、M2、M3、M4、M5 已完成并验证**（构建骨架、SDIO 寄存器读写/芯片识别、上电序列与固件下载、eFuse 与 MAC/BB/RF/信道初始化、mac80211 注册、RX 路径与扫描、TX 路径与 STA 模式）——下一步进入 M6（AP 模式与加密）。
 
 ---
 
@@ -278,7 +278,7 @@
 
 ---
 
-### M5：TX 路径与 STA 模式
+### M5：TX 路径与 STA 模式（已完成）
 
 **目标**：支持扫描、关联、DHCP 和数据收发，完成 STA 模式基本功能。
 
@@ -317,6 +317,36 @@
 - 首期不启用 AMPDU/AMSDU，先保证单帧正确性。
 - 若密钥配置未完成，需明确使用软件加密路径并验证与 `mac80211` 行为一致。
 - TX 描述符大小是 40 字节，不要误用其他芯片布局。
+
+**实现记录**
+
+- TX 描述符与发送：
+  - 40 字节 packed 描述符，字段位域取自 `include/rtl8188f_xmit.h`；`pkt_size` 为 802.11 负载长度，`offset=40`，`FIRST_SEG|LAST_SEG`，多播/广播置 `BMC`。SDIO 路径与厂商 `rtl8188f_fill_default_txdesc()` 一致，不置 `OWN` 位。
+  - 校验和按厂商 `rtl8188f_cal_txdesc_chksum()` 计算：低 16 位清零后对前 32 字节（16 个小端 u16）异或，写入 dword7 低 16 位。
+  - 队列映射：BE/BK→LOQ（device 6，页索引 2）、VI→MIQ（device 5，页索引 1）、VO/MGMT→HIQ（device 4，页索引 0）；`qsel` 使用厂商 `QSLT_*` 值（BE=0、BK=2、VI=5、VO=7、MGMT=0x12）。
+  - 速率取自 `tx_info->control.rates[0]`：HT MCS 映射为 `0x0c + idx` 并处理 short GI，传统速率取 2.4 GHz `hw_value` 并处理 short preamble；置 `USE_DRIVER_RATE|DISABLE_FB`，数据帧 `DATA_RATE_FB_LIMIT=0x1f`，管理帧回退 1 Mbps；RTS/CTS 使用 24 Mbps RTS 速率。
+  - `sdio.c` 增加 `rtl8189ftv_sdio_write_tx_fifo()`：长度 RND4 后编码 `ftaddr=(dev<<13)|(len>>2)`，超过 512 字节按 512 字节向上取整后单次 CMD53 写入。
+- 流控与发送调度：
+  - `tx_handler` 在原子上下文入队并 `mod_delayed_work`；TX workqueue 负责 SDIO 写入、页/OQT 扣减与完成上报。
+  - 本地寄存器读取 `SDIO_REG_FREE_TXPG(0x20)` 8 字节（偶数字节依次为 HI/MID/LO/PUB）与 `AC_OQT_FREEPG(0x2a)`；所需页数 `DIV_ROUND_UP(skb->len,128)`；页/OQT 不足时在 workqueue 中短暂轮询后延迟重试，不阻塞原子上下文。
+  - 本地寄存器对齐访问（长度≥4 且 4 字节对齐）改用 CMD53 读写，显著降低页状态轮询耗时。
+  - 待发送队列达到 64 帧停止 mac80211 队列，回落到 32 帧以下唤醒；`tx_stop()` 唤醒所有队列并释放剩余 skb。
+- STA 管理与 H2C：
+  - `add_interface` 只接受 `NL80211_IFTYPE_STATION`，写 MSR linktype 与 `REG_MACID(0x610)`；`bss_info_changed` 写 `REG_BSSID(0x618)`、基本速率/响应速率、短前导 ACK、短时隙/EDCA/AIFS、`BCN_PSR_RPT(0x6a8)` 并停止 beacon 相关逻辑。
+  - H2C 使用 4 个 mailbox（`HMTFR=0x1cc`、`HMBOX_0=0x1d0`、`HMBOX_EXT0=0x1f0`）：媒体状态命令 `0x01`（STA connect 时 `BIT(0)|(role<<4)`，与厂商 MLME STA 一致）与 MACID 配置命令 `0x40`（rate mask 来自 `supp_rates` 与 HT MCS rx_mask）。
+  - STA 使用 MACID 0，其他接口类型按位图分配 1–15。
+  - 首期不实现 `.set_key`，由 mac80211 使用软件加密（CCMP）并在 TX 描述符保持 `SEC_TYPE=0`；实现 `.ampdu_action` 桩返回 `-EOPNOTSUPP`，避免 mac80211 在 `start_tx_ba_session` 中 WARN。
+- MAC/TX 初始化补充：`rtl8189ftv_mac_init_tx()` 配置 SDIO 本地 `TX_CTRL(0x0000)`、EDCA/USTIME、重试限制 `0x3030`、ACK timeout、FWHW_TXQ_CTRL、Beacon/包生命周期/HWSEQ/BAR/CAM/NAV、单包 AMPDU、AMPDU max time、ARFR0/1 等厂商初始化值。
+- 实板验证（OpenWrt 25.12.7，Linux 6.12.122，主机 2.4 GHz AP 信道 13、20 MHz，信号约 -27 dBm）：
+  - `iw dev wlan0 scan` 正常发现周边 BSS；`wpa_supplicant` 完成 WPA2 关联；`udhcpc` 获取 IP；ping 板卡→主机 0% 丢包，平均约 3.7 ms。
+  - `iperf3` 3 s 测试：板卡→主机 UDP 12.9 Mbps（0% 丢包）/ TCP 10.3 Mbps；主机→板卡 UDP 10.2 Mbps（0.037% 丢包）/ TCP 10.1 Mbps；AP 侧双向链路速率 72.2 Mbps（MCS7 short GI）。
+  - 接口 up 时直接 `rmmod rtl8189ftv` 正常停止 TX/RX、释放 workqueue 与 SDIO IRQ，`dmesg` 无 WARN/BUG/oops。
+- 已知限制（留待 M6/M7）：
+  - 未实现 AMPDU/AMSDU（单帧发送），TCP 吞吐受单帧及无线环境影响；
+  - 未实现硬件 TX report，当前 TX 完成采用乐观 ACK 上报，速率控制拿不到真实重传/失败信息；
+  - 仅 STA 模式与软件加密，无 AP 模式、硬件 CAM 加密、省电模式；
+  - 新烧录的固件镜像未包含 `rtlwifi/rtl8188fufw.bin`，模块开机自动加载会失败；需将固件放入 `/lib/firmware/rtlwifi/`（本板已手动安装并验证）。
+  - 若板上 `/etc/config/wireless` 存在自动管理的 `radio0`，netifd 可能创建/移除 `wlan0` 干扰手动测试；手动测试前可临时 `uci set wireless.radio0.disabled=1 && uci commit wireless && wifi reload`，测试后恢复。
 
 ---
 

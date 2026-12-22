@@ -6,6 +6,8 @@
 #include <linux/device.h>
 #include <linux/if_ether.h>
 #include <linux/mmc/sdio_func.h>
+#include <linux/mutex.h>
+#include <linux/skbuff.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
@@ -66,11 +68,17 @@
 #define RTL8189FTV_EFUSE_XTAL_K_OFFSET		0xb9
 
 struct ieee80211_hw;
+struct ieee80211_vif;
 
 #define RTL8189FTV_DEBUG_RX		BIT(0)
 #define RTL8189FTV_DEBUG_IRQ		BIT(1)
+#define RTL8189FTV_DEBUG_TX		BIT(2)
 
 extern unsigned int rtl8189ftv_debug;
+
+struct rtl8189ftv_sta {
+	u8 macid;
+};
 
 struct rtl8189ftv_dev {
 	struct sdio_func *func;
@@ -91,6 +99,28 @@ struct rtl8189ftv_dev {
 	unsigned long rx_c2h;
 	unsigned long rx_dropped;
 	unsigned long rx_errors;
+	struct sk_buff_head tx_pending;
+	struct delayed_work tx_work;
+	struct mutex h2c_mutex;
+	u8 *tx_buf;
+	size_t tx_buf_len;
+	bool tx_enabled;
+	unsigned long tx_flags;
+	u32 tx_free_pg[3];
+	u32 tx_pub_pg;
+	u8 tx_oqt_free;
+	u8 h2c_next_mbox;
+	struct ieee80211_vif *vif;
+	bool associated;
+	bool ht_associated;
+	u16 macid_map;
+	u8 bssid[ETH_ALEN];
+	u8 slot_time;
+	u32 rts_threshold;
+	unsigned long tx_packets;
+	unsigned long tx_bytes;
+	unsigned long tx_dropped;
+	unsigned long tx_errors;
 	u16 fw_version;
 	u16 fw_subversion;
 	u16 fw_signature;
