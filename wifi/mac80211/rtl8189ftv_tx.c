@@ -884,7 +884,7 @@ static void rtl8189ftv_tx_beacon_work(struct work_struct *work)
 
 	ret = rtl8189ftv_sdio_read8(rtl, RTL8189FTV_REG_TDECTRL + 2, &val);
 	if (!ret) {
-		val |= BIT(0);
+		val |= RTL8189FTV_BCN_VALID >> 16;
 		ret = rtl8189ftv_sdio_write8(rtl,
 					     RTL8189FTV_REG_TDECTRL + 2, val);
 	}
@@ -894,7 +894,7 @@ static void rtl8189ftv_tx_beacon_work(struct work_struct *work)
 	ret = rtl8189ftv_sdio_read8(rtl,
 				    RTL8189FTV_REG_DWBCN1_CTRL + 2, &val);
 	if (!ret) {
-		val &= ~BIT(4);
+		val &= ~(RTL8189FTV_SW_BCN_SEL >> 16);
 		ret = rtl8189ftv_sdio_write8(rtl,
 					     RTL8189FTV_REG_DWBCN1_CTRL + 2,
 					     val);
@@ -911,7 +911,7 @@ static void rtl8189ftv_tx_beacon_work(struct work_struct *work)
 		usleep_range(50, 100);
 		ret = rtl8189ftv_sdio_read8(rtl,
 					    RTL8189FTV_REG_TDECTRL + 2, &val);
-		if (ret || (val & BIT(0)))
+		if (ret || (val & (RTL8189FTV_BCN_VALID >> 16)))
 			break;
 	}
 	if (i == 300 && READ_ONCE(rtl->tx_enabled))
@@ -975,11 +975,6 @@ int rtl8189ftv_tx_set_interface(struct rtl8189ftv_dev *rtl,
 	if (rtl->vif && rtl->vif != vif)
 		return -EBUSY;
 
-	rtl->vif = vif;
-	rtl->slot_time = 20;
-	rtl->associated = false;
-	rtl->ht_associated = false;
-
 	ret = rtl8189ftv_tx_set_linktype(rtl, linktype);
 	if (ret)
 		return ret;
@@ -988,11 +983,17 @@ int rtl8189ftv_tx_set_interface(struct rtl8189ftv_dev *rtl,
 	if (ret)
 		return ret;
 
+	if (vif->type == NL80211_IFTYPE_AP) {
+		ret = rtl8189ftv_tx_init_ap_regs(rtl);
+		if (ret)
+			return ret;
+	}
+
 	ether_addr_copy(rtl->mac_addr, vif->addr);
-
-	if (vif->type == NL80211_IFTYPE_AP)
-		return rtl8189ftv_tx_init_ap_regs(rtl);
-
+	rtl->vif = vif;
+	rtl->slot_time = 20;
+	rtl->associated = false;
+	rtl->ht_associated = false;
 	return 0;
 }
 

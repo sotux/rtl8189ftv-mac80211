@@ -4,7 +4,8 @@
 
 本项目的目标是用一个可独立编译、可热加载的 Out-of-Tree 内核模块，替换 Realtek 专有驱动 `rtl8189fs`（源码位于 [`../rtl8189ES_linux`](../rtl8189ES_linux)）。驱动只负责硬件相关部分，802.11 状态机、扫描、认证、关联、速率控制等交给内核 `mac80211` 子系统完成。
 
-> 当前状态：**M6 已完成**——在 M5 TX/STA 基础上实现 AP 模式与硬件 CAM 加密：支持 `NL80211_IFTYPE_AP`、Beacon 模板/更新（`start_ap` / `stop_ap` / `set_tim` 与独立 Beacon work）、AP 客户端 MACID/速率掩码/媒体状态 H2C 管理、AP RX 过滤、16 项 CAM 密钥管理与 CCMP/WEP/TKIP 硬件加解密路径（TX descriptor `SEC_TYPE`，AP 广播/组播 `EN_DESC_ID`）。实板（OpenWrt 25.12.7 / Linux 6.12.122）使用真实 `hostapd` 验证开放 AP 与 WPA2-CCMP AP：客户端扫描、认证、关联、DHCP（开放 AP 客户端获得 `192.168.50.18`）、双向 ARP/组密钥、ping、iperf3 均通过；15 s GTK rekey 连续 4 轮及 3 次客户端重连后仍保持 `authorized`，AP 运行中直接 `rmmod` 无 WARN/oops。当前环境 AP 模式 UDP 板卡→主机约 10.5 Mbps、TCP 约 4–8 Mbps，STA WPA2 回归双向 TCP 约 6.8 Mbps；受单客户端硬件条件限制，多客户端并发尚未实机验证（驱动按 15 个客户端 MACID 实现）。未启用 AMPDU/AMSDU 与硬件 TX report，详见 [docs/implementation-plan.md](./docs/implementation-plan.md) 的 M6 记录。本板 eFuse 仅含 18 字节物理数据且 `0x11A` MAC 为 `0xff`，驱动按计划发出警告并回退随机 MAC，crystal cap/TX 功率使用默认值。下一步为 M7（稳定性、性能与清理）。
+> 当前状态：**M0–M7 全部完成**——在 M6 的 AP 模式与硬件 CAM 加密基础上，M7 完成稳定性、性能与清理验证：20 次连续 `insmod`/`rmmod`（无内存/slab 泄漏趋势、无 WARN/oops）、15 次连续完整扫描、WPA2 STA 60 秒双向压测（约 7 Mbps）与重连循环、WPA2-CCMP AP 双客户端并发与 60 秒长稳（两客户端均保持 `authorized`，无 WARN/oops，并发 TCP 约 5–7 Mbps）。最终代码 `make clean && make` 无 warning/error，`checkpatch.pl` 通过。测试详情与优化评估见 [docs/m7-test-report.md](./docs/m7-test-report.md)。当前驱动支持 STA/AP、WPA2-CCMP 硬件加解密、GTK rekey、AP 组密钥、AP 运行中安全卸载；首期仍不启用 AMPDU/AMSDU、硬件 TX report 与 AP/STA 省电。本板 eFuse 严重不完整（仅 18 字节物理数据、`0x11A` MAC 为 `0xff`），驱动按计划警告并回退随机 MAC，crystal cap/TX 功率使用默认值。后续优化方向：AMPDU/AMSDU、硬件 TX report、省电与更多客户端长稳压测（详见 M7 报告）。
+>
 > 后续所有实现与验证约定见 [Agent.md](./Agent.md)，详细计划见 [docs/implementation-plan.md](./docs/implementation-plan.md)。
 
 ---
@@ -369,7 +370,7 @@ ip addr add 192.168.50.1/24 dev wlan0
 # 如使用板载 DHCP：可用 dnsmasq --interface=wlan0 --dhcp-range=192.168.50.10,192.168.50.20,12h
 ```
 
-> AP 测试注意：主机侧使用内置无线网卡（如 `wlp0s20f3`）作为客户端，不要改动外置 USB 网卡（如 `wlxa047d762edf1`）的现有连接；测试时建议关闭客户端主机 Wi-Fi 省电（`iw dev wlp0s20f3 set power_save off`），否则省电客户端接收广播/组播会出现额外延迟；测试后恢复主机连接与 NetworkManager 配置。OpenWrt `fw4` 默认只允许 `br-lan` 输入，给独立 `wlan0` 分配测试 IP 时需临时添加允许 `iifname "wlan0"` 的规则，测试后 `/etc/init.d/firewall reload` 清理。
+> AP 测试注意：主机侧可使用内置无线网卡（如 `wlp0s20f3`）和外置 USB 网卡（如 `wlxa047d762edf1`）做双客户端验证；测试时建议关闭客户端主机 Wi-Fi 省电（`iw dev wlp0s20f3 set power_save off`），否则省电客户端接收广播/组播会出现额外延迟。需要使用主机外置网卡做测试时，结束后应删除临时 NetworkManager profile、恢复原有的 `autoconnect` 设置，并把其中一块网卡恢复到既有 `CHULAI` 或 `CHULAI-2.4G` 连接，确保主机保持联网；不要提交无线密码到仓库。OpenWrt `fw4` 默认只允许 `br-lan` 输入，给独立 `wlan0` 分配测试 IP 时需临时添加允许 `iifname "wlan0"` 的规则，测试后 `/etc/init.d/firewall reload` 清理。
 
 > 若板端 `/etc/config/wireless` 存在由 `netifd` 管理的 `radio0`，开机/`wifi reload` 时可能自动创建或移除 `wlan0` 并干扰手动测试；可临时 `uci set wireless.radio0.disabled=1 && uci commit wireless && wifi reload`，测试后恢复。当前仓库固件镜像默认未带 `rtl8188fufw.bin` 时，需先放入 `/lib/firmware/rtlwifi/`。
 
@@ -386,7 +387,7 @@ ip addr add 192.168.50.1/24 dev wlan0
 | M4 | 已完成 | RX 路径与中断处理 | 能收到管理帧并交给 mac80211（scan 有结果） |
 | M5 | 已完成 | TX 路径、STA 模式、H2C 与软件加密 | WPA2 关联、DHCP、ping、iperf3 双向传输通过 |
 | M6 | 已完成 | AP 模式、硬件 CAM 加密与稳定性 | hostapd 正常启动，开放/WPA2-CCMP 客户端关联、DHCP、组密钥、重连/重密钥与 iperf3 通过；AP 运行中 `rmmod` 无 WARN/oops |
-| M7 | 待开始 | 稳定性、性能、AMPDU/省电与清理 | 长稳与多客户端验证，吞吐稳定，卸载/重载无泄漏，`checkpatch` 通过 |
+| M7 | 已完成 | 稳定性、性能、双客户端验证与清理 | 20 次加载/卸载与 slab/内存检查、15 次连续扫描、STA 60 s 压测、AP 双客户端并发/60 s 长稳均无 WARN/oops；编译无 warning、`checkpatch` 通过；优化项已评估归档 |
 
 ---
 
@@ -434,4 +435,5 @@ ip addr add 192.168.50.1/24 dev wlan0
 
 - [Agent.md](./Agent.md)：AI/开发者的实现约束、构建命令、验证清单与常见陷阱。
 - [实现计划](./docs/implementation-plan.md)：分阶段实现路线、测试矩阵与验收标准。
+- [M7 测试报告](./docs/m7-test-report.md)：加载卸载、连续扫描、STA/AP 长稳、双客户端与优化评估记录。
 - `docs/`：后续开发相关文档（设计说明、寄存器笔记、调试记录、测试报告、计划等）统一放在该目录下。

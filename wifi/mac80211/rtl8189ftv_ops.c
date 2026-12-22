@@ -307,6 +307,7 @@ int rtl8189ftv_wifi_register(struct rtl8189ftv_dev *rtl)
 	struct ieee80211_hw *hw = rtl->hw;
 	int ret;
 
+	ieee80211_hw_set(hw, SIGNAL_DBM);
 	hw->queues = 4;
 	hw->extra_tx_headroom = 40;
 	hw->sta_data_size = sizeof(struct rtl8189ftv_sta);

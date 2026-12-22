@@ -14,7 +14,7 @@
 
 **只允许修改本仓库。** 除非用户明确要求，不要修改 `rtl8189ES_linux` 或 `openwrt` 中的任何文件。
 
-当前状态：M0、M1、M2、M3、M4、M5、M6 已完成。仓库已包含 Out-of-Tree 构建骨架、SDIO 寄存器读写、上电/下电序列、固件下载、eFuse 解析、MAC/BB/RF 初始化、LLT/队列初始化、`mac80211` 注册、RX 路径、TX 路径、STA 模式、AP 模式与硬件 CAM 加密；上电后实板读得 `REG_SYS_CFG=0x10441523`（`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R`），`iw phy` 显示 2.4 GHz 1–14 信道与 HT20 MCS 0–7。实板已验证 STA WPA2 关联/DHCP/ping/iperf3，以及真实 `hostapd` 开放 AP/WPA2-CCMP AP 的关联、DHCP、组密钥、GTK rekey、重连、iperf3 与 AP 运行中 `rmmod`（无 WARN/oops）。下一步为 M7（稳定性、性能与清理）；后续按本文第 5 节顺序推进。
+当前状态：M0、M1、M2、M3、M4、M5、M6、M7 已完成。仓库已包含 Out-of-Tree 构建骨架、SDIO 寄存器读写、上电/下电序列、固件下载、eFuse 解析、MAC/BB/RF 初始化、LLT/队列初始化、`mac80211` 注册、RX 路径、TX 路径、STA 模式、AP 模式、硬件 CAM 加密以及 M7 稳定性/性能清理验证；实板已验证 STA/AP WPA2、DHCP、硬件加解密、GTK rekey、双客户端并发、60 秒长稳、20 次加载/卸载与 15 次连续扫描，无 WARN/oops，编译无 warning，`checkpatch.pl` 通过。详细测试记录见 `docs/m7-test-report.md`；后续工作为 AMPDU/AMSDU、硬件 TX report、省电与更多客户端长稳等优化项。
 
 ---
 
@@ -36,7 +36,7 @@
 | 网络与 SSH | 主机与开发板通过网线直连；开发板 LAN 口 IP `192.168.1.1`，可直接 `ssh root@192.168.1.1` 登录 |
 | 板上内核版本 | `6.12.122`，模块目录 `/lib/modules/6.12.122` |
 | 调试连接 | 以太网 SSH（`ssh root@192.168.1.1`），串口 `uart0` 115200 可选 |
-| 主机测试无线网卡 | 使用主机内置 `wlp0s20f3` 做 STA/AP 测试；外置 USB 网卡（当前 `wlxa047d762edf1`）保持既有连接，不要改动，避免主机断网 |
+| 主机测试无线网卡 | 单客户端测试优先使用内置 `wlp0s20f3`；双客户端测试可临时使用内置 `wlp0s20f3` 与外置 USB `wlxa047d762edf1`。测试结束后必须删除临时 NetworkManager profile、恢复 `autoconnect` 设置，并至少把一块网卡恢复到既有 `CHULAI` / `CHULAI-2.4G` 连接，保证主机联网；不要修改/提交无线密码 |
 
 关键事实：OpenWrt `openwrt-25.12.7-cust`（Linux 6.12.122）内核树 `.config` 中 **`CONFIG_MAC80211` / `CONFIG_CFG80211` 未编进内核**，实际 `mac80211.ko` / `cfg80211.ko` 来自 backports 6.18.67。不要用内核树里的 `net/mac80211` 头文件或默认 `Module.symvers` 编译本驱动，否则符号解析会失败。
 
@@ -72,6 +72,12 @@
   - AP 客户端管理：`sta_add` 分配 MACID，H2C `0x40` 写入该 MACID 的速率掩码（legacy `supp_rates` + HT MCS `rx_mask<<12`，SGI bit7），H2C `0x01` 上报媒体状态（`BIT(0)|(role<<4)`, `macid`；AP 启动用 role 0/macid 0，AP 客户端用 `H2C_ROLE_STA=1` + 客户端 macid；STA 接口用 `H2C_ROLE_AP=2` + macid 0）。`sta_remove` 上报断开并归还 MACID。
   - AP RX 过滤：`configure_filter` 在 AP 模式下清除 `RCR_CHECK_BSSID_MATCH|CHECK_BSSID_BEACON`，并强制 `ACCEPT_PM` 以接收 PS-Poll；其余仍按 mac80211 flags 配置。
   - 实测注意：AP 客户端主机若开启 Wi-Fi 省电，广播/ARP 首个包可能出现约 50–600 ms 额外延迟；测试时关闭客户端省电（`iw dev wlp0s20f3 set power_save off`）。单客户端硬件条件下验证了 15 s GTK rekey 4 轮、3 次重连、AP 运行中 rmmod；多客户端并发（≥2）尚未实机验证，留待 M7。
+- M7 稳定性/性能要点（已验证）：
+  - 20 次连续 `insmod`/`rmmod` 全部成功，无 WARN/BUG/oops；卸载后 `MemFree`/`Slab`、kmalloc/skbuff `objects_partial` 无泄漏趋势，SDIO IRQ 无残留注册。
+  - 15 次连续完整扫描全部成功（43 BSS）；STA WPA2 60 秒双向压测约 7 Mbps；AP WPA2 双客户端并发与 60 秒长稳两客户端保持 `authorized`，无 WARN/oops。
+  - 高频突发下可能出现少量 `RX error/overflow HISR=0x40000021`（RX FIFO 溢出）及 `rx drop misc` 增长，不导致卡死；后续通过 RX 聚合/调度优化。外置 USB `mt7601u` 客户端在共享信道下 TCP 重传明显偏高。
+  - 已启用 `IEEE80211_HW_SIGNAL_DBM`（`ieee80211_hw_set(hw, SIGNAL_DBM)`）；AP/STA station dump 可显示 dBm 信号。
+  - 快速 STA 重连（约 3 秒间隔）在 10 次中出现 1 次对端认证/关联响应超时，立即重试及 4 秒间隔 5 次循环均成功，驱动侧无异常；稳定性测试建议间隔 ≥4 秒。
 - CAM / 硬件加密要点（M6 已验证）：
   - 寄存器：`CAM_CMD=0x670`（bit31 轮询、bit16 写、低位移 `idx<<3`）、`CAM_WRITE=0x674`、`SECURITY_CFG=0x680`；16 个 CAM 项（bitmap+mutex 管理）。每项 8 个 dword，`j=7..0` 写入：j=0 为 `ctrl|mac[0..1]`，j=1 为 `mac[2..5]`，j=2..5 为 16 字节密钥，j=6/7 写 0；每写一次 `CAM_WRITE` 后向 `CAM_CMD` 写 `POLLING|WRITE|(idx<<3)+j` 并等待 bit31 清零。
   - CAM ctrl：`BIT(15)` valid、`BIT(6)` group（非 pairwise）、bits5:2 为 cipher 低 4 位（WEP40=1、TKIP=2、CCMP=4、WEP104=5）、bits1:0 为 `keyidx`。MAC 地址：pairwise 用 `sta->addr`；AP 组密钥用 `vif->addr`；STA 组密钥用 BSSID/AP 地址。`set_key` 同时置 `CR(0x100)` bit9 并写 `SECURITY_CFG=0xcf`；key flags 设置 `GENERATE_IV`，CCMP 加 `SW_MGMT_TX`，TKIP 加 `GENERATE_MMIC`；`wiphy->cipher_suites` 仅 advertise WEP40/WEP104/TKIP/CCMP。
@@ -257,9 +263,10 @@ rtl8189ftv-mac80211/
 7. **M6 AP 模式与加密（已完成）**
    - 接口类型支持 AP；`bss_info_changed` Beacon 配置；16 项 CAM 密钥与硬件加解密。
    - 已用真实 `hostapd` 验证开放 AP/WPA2-CCMP AP：客户端扫描、认证、关联、DHCP、双向 ARP/组密钥、ping、iperf3、GTK rekey、重连与 AP 运行中 `rmmod` 通过；多客户端（≥2）留待 M7。
-8. **M7 稳定性**
-   - 卸载/重载、连续扫描、吞吐、长稳；修复内存/队列泄漏。
-   - 通过内核 `checkpatch.pl` 检查（若可用）。
+8. **M7 稳定性、性能与清理（已完成）**
+   - 20 次加载/卸载、15 次连续扫描、STA/AP 60 秒压测、AP 双客户端并发与 GTK rekey、最终构建 smoke 均通过；无 WARN/oops/泄漏趋势。
+   - 代码清理：启用 `SIGNAL_DBM`、修正接口初始化失败路径、Beacon 寄存器常量语义化；`make clean && make` 无 warning，`checkpatch.pl` 通过。
+   - 测试报告见 `docs/m7-test-report.md`；后续优化 backlog：AMPDU/AMSDU、硬件 TX report、省电、多客户端长稳、LED/电源管理。
 
 ---
 
@@ -360,6 +367,7 @@ iw dev wlan0 scan | head -50
 - **M4**：`iw dev wlan0 scan` 能列出周边 AP；可加载 `debug=3` 观察 RX/IRQ 日志。
 - **M5**：`wpa_supplicant` 关联成功，`udhcpc` 获取 IP，`ping` 网关，`iperf3` 双向打流；可加载 `debug=7`（bit2）观察 TX 描述符/队列/关联日志。
 - **M6**：`hostapd` 启动（开放/WPA2-CCMP），`iw dev` 显示 `type AP`；客户端（如主机内置 `wlp0s20f3`，勿动外置 USB 网卡连接）扫描、关联、DHCP、ping、iperf3；验证双向 ARP/组密钥与 `wpa_group_rekey=15` 多轮重密钥；客户端重连后仍 `authorized`；AP 运行中 `rmmod` 无 WARN/oops。测试主机建议关闭 Wi-Fi 省电（`iw dev wlp0s20f3 set power_save off`），测试结束恢复 NetworkManager 配置与主机连接。
+- **M7**：执行 `docs/m7-test-report.md` 中的项目：`make clean && make` 检查无 warning，`checkpatch.pl` 检查差异；至少 10 次 `insmod/rmmod` 并比较 `/proc/meminfo` 与 `/sys/kernel/slab/*/objects_partial`；连续扫描；STA/AP 60 秒 `iperf3`；双客户端 AP 并发与 GTK rekey；AP 运行中 `rmmod` 无 WARN/oops。测试完成后恢复板端 `/etc/config/wireless`、firewall 和主机至少一块 WiFi 到 `CHULAI`/`CHULAI-2.4G` 的联网连接。
 
 测试结束后检查：
 
@@ -393,7 +401,10 @@ insmod /tmp/rtl8189ftv.ko
 16. **AP Beacon 更新顺序**：Beacon 必须优先于普通数据帧（当前队列头部插入 `tx_pending`），否则数据繁忙时 `BCN_VALID` 轮询超时；Beacon work 只在 `BSS_CHANGED_BEACON_ENABLED`/`BSS_CHANGED_BEACON`/`.set_tim` 时调度，硬件按 `BCN_INTERVAL` 自动重复最新 Beacon，不要按每个 TBTT 轮询软件重发。
 17. **CAM/组密钥**：AP 组密钥 CAM 项的 MAC 必须使用 AP 本机 MAC（vendor 行为），STA 组密钥用 BSSID；AP 广播/组播 TX descriptor 需置 `EN_DESC_ID` 且 `MACID` 指向组密钥 CAM 索引，否则客户端无法解密广播。CAM 写序列为 8 个 dword（j=7..0），每步轮询 `CAM_CMD` bit31；`set_key` 失败/不支持 cipher 返回 `-EOPNOTSUPP` 时 mac80211 才可回退软件加密。
 18. **AP 测试环境**：只使用主机内置无线 `wlp0s20f3`（或等效备用网卡），不要改动外置 USB 网卡（`wlxa047d762edf1`）的现有连接以免主机断网；测试后删除临时 NetworkManager profile 并恢复主机连接；`fw4` 默认拒绝独立 `wlan0` 输入，临时测试需放行并在结束后 reload firewall。
-19. **省电与广播延迟**：客户端主机开着 Wi-Fi 省电时，AP 的广播/ARP 首个包可能延迟几十到几百毫秒（DTIM 唤醒），不要误判为组密钥失败；测试时关闭客户端省电并在报告中注明。AP 未实现多客户端并发实测与 AMPDU/AMSDU，留待 M7。
+19. **省电与广播延迟**：客户端主机开着 Wi-Fi 省电时，AP 的广播/ARP 首个包可能延迟几十到几百毫秒（DTIM 唤醒），不要误判为组密钥失败；测试时关闭客户端省电并在报告中注明。AP 多客户端已在 M7 验证 2 客户端，AMPDU/AMSDU 留待后续优化。
+20. **双网卡测试与主机联网恢复**：双客户端测试会临时占用外置 USB 网卡导致主机断网（有线 SSH 仍可用）；测试前记录 CHULAI/CHULAI-2.4G profile 的 UUID 与 `autoconnect` 状态，临时关闭其自动连接，测试后删除临时 profile、恢复 `autoconnect` 并重新激活既有 CHULAI 或 CHULAI-2.4G profile，确认主机默认路由与联网恢复。不要把无线密码写进仓库。
+21. **RX FIFO 溢出与重传**：高 MCS 突发下 SDIO RX FIFO 可能溢出，dmesg 出现 `RX error/overflow HISR=0x40000021`，station `rx drop misc` 增长；不要把它当作加密失败。当前无 AMPDU/AMSDU 且无硬件 TX report，共享信道下吞吐有限；评估性能时记录信道占用、客户端网卡型号（外置 mt7601u 重传偏高）与双客户端并发状态。
+22. **快速重连时序**：重启 `wpa_supplicant` 快速重连时若等待过短，可能遇到对端认证/关联响应超时（重试即可成功）；稳定性测试使用 ≥4 秒间隔并确认 wpa_supplicant 进程与前一次 scan/连接已退出，避免把测试时序问题误判为驱动挂死。
 
 ---
 

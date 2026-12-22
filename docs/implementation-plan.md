@@ -2,7 +2,7 @@
 
 本文档规划 RTL8189FTV（RTL8188F SDIO）原生 `mac80211` 驱动的实现路线。背景、硬件参数、构建环境和硬性约束见 [README.md](../README.md) 与 [Agent.md](../Agent.md)。
 
-当前状态：**M0、M1、M2、M3、M4、M5、M6 已完成并验证**（构建骨架、SDIO 寄存器读写/芯片识别、上电序列与固件下载、eFuse 与 MAC/BB/RF/信道初始化、mac80211 注册、RX 路径与扫描、TX 路径与 STA 模式、AP 模式与硬件 CAM 加密）——下一步进入 M7（稳定性、性能与清理）。
+当前状态：**M0、M1、M2、M3、M4、M5、M6、M7 全部完成并验证**（构建骨架、SDIO 寄存器/芯片识别、上电与固件下载、eFuse 与 MAC/BB/RF/信道、mac80211 注册、RX/扫描、TX/STA、AP 与硬件 CAM 加密、稳定性/性能与清理）——后续进入 AMPDU/AMSDU、硬件 TX report、省电等优化项。
 
 ---
 
@@ -380,29 +380,34 @@
 
 ---
 
-### M7：稳定性、性能与清理
+### M7：稳定性、性能与清理（已完成）
 
 **目标**：使驱动达到可长期运行和可维护状态。
 
-**任务**
+**完成内容与验证**（完整记录见 [m7-test-report.md](./m7-test-report.md)）
 
-1. 连续扫描、STA 连接、AP 承载、长时间 iperf3 压力测试。
-2. 反复 `insmod`/`rmmod` 至少 10 次，检查内存、IRQ、工作队列与 skb 泄漏。
-3. 运行内核 `checkpatch.pl`（如可用），清理代码风格问题与编译 warning。
-4. 检查并完善 `README.md`、`Agent.md` 与 `docs/` 下文档。
-5. 评估后续优化项：
-   - AMPDU/AMSDU；
-   - 硬件 TX report 与真实重传/速率反馈；
-   - 省电模式（AP/STA，含多客户端 PS 缓冲）；
-   - 多客户端并发与长稳压测；
-   - LED 与电源管理。
+1. 稳定性与压力测试：
+   - 20 次连续 `insmod`/`rmmod` 全部成功；`MemFree`/`Slab` 与 kmalloc/skbuff 缓存计数无泄漏趋势，SDIO IRQ 无残留，`dmesg` 无 WARN/BUG/oops。
+   - 15 次连续完整 `iw scan` 全部成功（43 BSS），无 WARN。
+   - STA WPA2 60 秒双向 `iperf3`：主机→板卡约 7.09 Mbps、板卡→主机约 6.56 Mbps；5 次 4 秒间隔重连全部成功（3 秒快速循环中 1 次对端认证超时后重试成功）。
+   - AP WPA2-CCMP 双客户端（主机内置 `wlp0s20f3` + 外置 USB `wlxa047d762edf1`）：两客户端同时 `authorized`，GTK rekey 正常；并发 TCP 主机→板卡约 5–6 Mbps（20/60 秒）、板卡→主机约 7 Mbps（20 秒）；60 秒长稳无 WARN/oops，内存稳定。高频突发下出现少量 RX FIFO overflow 日志，未导致异常，已记录为优化项。
+2. 代码清理：
+   - `rtl8189ftv_ops.c` 启用 `ieee80211_hw_set(hw, SIGNAL_DBM)`，station dump/速率控制可用 dBm RSSI。
+   - `rtl8189ftv_tx.c` 修正接口初始化失败路径（成功后才提交 `rtl->vif`/状态），Beacon work 使用语义化 `BCN_VALID`/`SW_BCN_SEL` 常量。
+   - 最终 `make clean && make` 无 warning/error；M7 差异通过 `scripts/checkpatch.pl`（0 errors / 0 warnings）。
+3. 文档：更新 `README.md`、`Agent.md`、本计划与 `docs/m7-test-report.md`。
+4. 优化项评估与 backlog：
+   - AMPDU/AMSDU（未实现，吞吐主要瓶颈）；
+   - 硬件 TX report 与真实重传/速率反馈（未实现，当前乐观 ACK）；
+   - 省电模式/AP 多客户端 PS 缓冲（未启用，客户端省电时广播延迟明显）；
+   - 更多客户端与更长时间压测；
+   - LED 与电源管理（未实现）。
 
-**验收标准**
+**验收结果**
 
-- 长稳压测无 oops/WARN/内存泄漏。
-- 吞吐达到 802.11n 1T1R 2.4 GHz 的合理水平（以实板环境为准）。
-- 驱动代码可稳定编译，无新增 warning。
-- 文档与实际实现、构建命令保持一致。
+- 长稳压测无 oops/WARN/内存泄漏趋势；双客户端及 GTK rekey 稳定。
+- 当前 2.4 GHz 拥挤环境下单流约 7 Mbps、双客户端共享约 5–7 Mbps（M5 干净环境曾达 10–12 Mbps）；瓶颈为无 AMPDU/TX report 与同频干扰，非驱动异常。
+- 驱动可稳定编译，无新增 warning；文档与实现、构建命令保持一致。
 
 ---
 
@@ -420,8 +425,8 @@
 | STA 吞吐 | `iperf3` | 稳定传输，无队列卡死 |
 | AP 模式（开放） | `hostapd` + 客户端 + DHCP | 启动、关联、DHCP、转发正常 |
 | AP 模式（WPA2-CCMP） | `hostapd` + 客户端 | 关联、硬件加解密、组密钥/GTK rekey、重连正常 |
-| AP 多客户端 | `hostapd` + ≥2 客户端 | MACID/CAM/队列无冲突（M7 验证） |
-| 稳定性 | 长稳压测 + 重复加载 | 无 oops/WARN/泄漏 |
+| AP 多客户端 | `hostapd` + 2 客户端 | 已由 M7 验证：双客户端关联、并发 TCP、GTK rekey、60 秒长稳通过 |
+| 稳定性 | 20 次加载/卸载 + 15 次扫描 + 60 秒压测 | 已由 M7 验证：无 oops/WARN，内存/slab 无泄漏趋势 |
 
 ---
 
