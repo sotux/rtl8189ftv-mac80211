@@ -105,10 +105,8 @@ static int rtl8189ftv_rx_read_hisr(struct rtl8189ftv_dev *rtl, u32 *hisr)
 	u8 raw[4];
 	int ret;
 
-	sdio_claim_host(rtl->func);
-	ret = rtl8189ftv_sdio_local_read_raw(rtl, RTL8189FTV_SDIO_REG_HISR,
-					     raw, sizeof(raw));
-	sdio_release_host(rtl->func);
+	ret = rtl8189ftv_sdio_local_read(rtl, RTL8189FTV_SDIO_REG_HISR,
+					 raw, sizeof(raw));
 	if (ret)
 		return ret;
 
@@ -119,15 +117,10 @@ static int rtl8189ftv_rx_read_hisr(struct rtl8189ftv_dev *rtl, u32 *hisr)
 static int rtl8189ftv_rx_clear_hisr(struct rtl8189ftv_dev *rtl, u32 bits)
 {
 	u8 raw[4];
-	int ret;
 
 	rtl8189ftv_rx_store_le32(raw, bits);
-	sdio_claim_host(rtl->func);
-	ret = rtl8189ftv_sdio_local_write_raw(rtl,
-					      RTL8189FTV_SDIO_REG_HISR,
-					      raw, sizeof(raw));
-	sdio_release_host(rtl->func);
-	return ret;
+	return rtl8189ftv_sdio_local_write(rtl, RTL8189FTV_SDIO_REG_HISR,
+					   raw, sizeof(raw));
 }
 
 static bool rtl8189ftv_rx_cck_rssi(u8 cck_agc_rpt, s8 *rssi)
@@ -355,29 +348,17 @@ next:
 static int rtl8189ftv_rx_read_request_len(struct rtl8189ftv_dev *rtl,
 					  u16 *len)
 {
-	u8 raw[2];
-	u16 val;
+	u8 raw[4];
 	int ret;
 
+	/* One 32-bit CMD53 instead of two/three CMD52 byte reads. */
 	ret = rtl8189ftv_sdio_local_read(rtl,
 					 RTL8189FTV_SDIO_REG_RX0_REQ_LEN,
 					 raw, sizeof(raw));
 	if (ret)
 		return ret;
 
-	val = rtl8189ftv_rx_le16(raw);
-	/* 8188F CMD52 reads can report lengths with a zero low byte. */
-	if (val && !(val & 0xff)) {
-		u8 extra = 0;
-
-		ret = rtl8189ftv_sdio_local_read(rtl,
-						 RTL8189FTV_SDIO_REG_RX0_REQ_LEN,
-						 &extra, sizeof(extra));
-		if (ret)
-			return ret;
-		val += extra;
-	}
-	*len = val;
+	*len = rtl8189ftv_rx_le16(raw);
 	return 0;
 }
 
@@ -439,12 +420,22 @@ static void rtl8189ftv_rx_work(struct work_struct *work)
 		if (READ_ONCE(rtl->rx_enabled))
 			queue_work(rtl->wq, &rtl->rx_work);
 	}
+
+	if (READ_ONCE(rtl->rx_enabled)) {
+		ret = rtl8189ftv_rx_set_himr(rtl,
+					     RTL8189FTV_SDIO_HIMR_RX_REQUEST);
+		if (ret)
+			dev_err_ratelimited(rtl->dev,
+					    "failed to unmask SDIO RX interrupt: %d\n",
+					    ret);
+	}
 }
 
 static void rtl8189ftv_rx_irq(struct sdio_func *func)
 {
 	struct rtl8189ftv_dev *rtl = sdio_get_drvdata(func);
-	u8 raw[4];
+	/* HISR followed by RX0_REQ_LEN, both in the local register space. */
+	u8 raw[8];
 	u32 hisr;
 	int ret;
 
@@ -452,19 +443,19 @@ static void rtl8189ftv_rx_irq(struct sdio_func *func)
 		return;
 
 	/* The SDIO core calls this handler with the host already claimed. */
-	ret = rtl8189ftv_sdio_local_read_raw(rtl, RTL8189FTV_SDIO_REG_HISR,
-					     raw, sizeof(raw));
+	ret = sdio_memcpy_fromio(rtl->func, raw, RTL8189FTV_SDIO_REG_HISR,
+				 sizeof(raw));
 	if (ret)
 		return;
 
 	hisr = rtl8189ftv_rx_le32(raw);
 	if (hisr & RTL8189FTV_SDIO_HISR_CLEAR_MASK) {
 		u32 clear = hisr & RTL8189FTV_SDIO_HISR_CLEAR_MASK;
+		u8 clear_raw[4];
 
-		rtl8189ftv_rx_store_le32(raw, clear);
-		ret = rtl8189ftv_sdio_local_write_raw(rtl,
-						      RTL8189FTV_SDIO_REG_HISR,
-						      raw, sizeof(raw));
+		rtl8189ftv_rx_store_le32(clear_raw, clear);
+		ret = sdio_memcpy_toio(rtl->func, RTL8189FTV_SDIO_REG_HISR,
+				       clear_raw, sizeof(clear_raw));
 		if (ret)
 			return;
 		if (hisr & (RTL8189FTV_SDIO_HISR_RXERR |
@@ -473,7 +464,20 @@ static void rtl8189ftv_rx_irq(struct sdio_func *func)
 	}
 
 	if (rtl8189ftv_debug & RTL8189FTV_DEBUG_IRQ)
-		dev_info(rtl->dev, "sdio irq: HISR=0x%08x\n", hisr);
+		dev_info(rtl->dev, "sdio irq: HISR=0x%08x len=%u\n",
+			 hisr, rtl8189ftv_rx_le16(raw + 4));
+
+	if (!(hisr & RTL8189FTV_SDIO_HISR_RX_REQUEST) &&
+	    !rtl8189ftv_rx_le16(raw + 4))
+		return;
+
+	/*
+	 * Mask RX_REQUEST while the FIFO is drained by rx_work. Otherwise
+	 * the card keeps DAT1 asserted and ksdioirqd spins on the interrupt.
+	 */
+	sdio_writeb(rtl->func, 0, RTL8189FTV_SDIO_REG_HIMR, &ret);
+	if (ret)
+		return;
 
 	queue_work(rtl->wq, &rtl->rx_work);
 }
@@ -608,6 +612,7 @@ void rtl8189ftv_rx_cleanup(struct rtl8189ftv_dev *rtl)
 	}
 
 	cancel_work_sync(&rtl->rx_work);
+	rtl8189ftv_rx_set_himr(rtl, 0);
 
 	kfree(rtl->rx_buf);
 	rtl->rx_buf = NULL;
@@ -657,6 +662,7 @@ void rtl8189ftv_rx_stop(struct rtl8189ftv_dev *rtl)
 	WRITE_ONCE(rtl->rx_enabled, false);
 	rtl8189ftv_rx_set_himr(rtl, 0);
 	cancel_work_sync(&rtl->rx_work);
+	rtl8189ftv_rx_set_himr(rtl, 0);
 	dev_info(rtl->dev,
 		 "rx stop: pkts=%lu drop=%lu err=%lu c2h=%lu crc=%lu icv=%lu invalid=%lu bad_len=%lu bad_rate=%lu\n",
 		 rtl->rx_packets, rtl->rx_dropped, rtl->rx_errors,
