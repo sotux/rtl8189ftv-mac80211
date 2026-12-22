@@ -126,7 +126,7 @@
 
 1. 从 `../rtl8189ES_linux/hal/rtl8188f/Hal8188FPwrSeq.c` 提取 SDIO 上电序列，参考 `hal/HalPwrSeqCmd.c` 实现精简解析器。
 2. 实现固件加载：
-   - 使用 `request_firmware()` 加载 `rtlwifi/rtl8188fufw.bin`；
+   - 使用 `request_firmware()` 加载 `rtlwifi/rtl8189ftv_fw.bin`（缺失回退 `rtlwifi/rtl8188fufw.bin`）；
    - 检查 32 字节固件头，签名判断 `(signature & 0xFFF0) == 0x88F0`，跳过头部；
    - 若文件不存在或版本不兼容，准备从厂商 `array_mp_8188f_fw_nic` 导出的备选固件方案。
 3. 参考 `rtl8188f_FirmwareDownload()` 实现下载流程：
@@ -147,15 +147,15 @@
 
 **风险与备注**
 
-- 厂商内嵌固件为 v0x000e（20306 字节），上游 `rtl8188fufw.bin` 为 v0x0004（21020 字节）；已实板验证上游固件可用于本驱动。
-- OpenWrt 默认未安装 `rtl8188fu-firmware`，测试前需手动放到板子 `/lib/firmware/rtlwifi/`。
+- 原厂商内嵌固件为 v0x000e（20306 字节），上游 `rtl8188fufw.bin` 为 v0x0004（21020 字节）；2026-12-22 起默认使用 v5.15.6 导出的 `firmware/rtl8189ftv_fw.bin`（v15.2，20874 字节），缺失时回退 `rtl8188fufw.bin`。
+- OpenWrt 默认未安装固件包，测试前需手动将 `firmware/rtl8189ftv_fw.bin` 放到板子 `/lib/firmware/rtlwifi/`。
 - 固件下载依赖 SDIO CMD53 批量写，确认 block 边界与长度对齐处理正确。
 
 **验证记录（2026-12-21）**
 
 - 实现 `platform/rtl8189ftv_pwrseq.c`：移植 `card_enable_flow` / `card_disable_flow` 精简解析器，完成 `REG_CR` CMD52/CMD53 一致性检查与 `0x1b8` scratch 寄存器读写测试。
-- 实现 `firmware/rtl8189ftv_fw.c`：`request_firmware("rtlwifi/rtl8188fufw.bin")`、固件头解析（32 字节，签名 `0x88f1`）、分页 4 KiB 写入、校验和轮询、`_FWFreeToGo()` 等待 `MCUFWDL_RDY | FWDL_ChkSum_rpt | WINTINI_RDY | RAM_DL_SEL`。
-- 实板下载 payload 20988 字节，版本 `0x0004`，耗时约 110–120 ms；`MCUFWDL=0x070505c6`，`WINTINI_RDY` 置位。
+- 实现 `firmware/rtl8189ftv_fw.c`：`request_firmware("rtlwifi/rtl8189ftv_fw.bin")`（缺失回退 `rtl8188fufw.bin`）、固件头解析（32 字节，签名 `0x88f1`）、分页 4 KiB 写入、校验和轮询、`_FWFreeToGo()` 等待 `MCUFWDL_RDY | FWDL_ChkSum_rpt | WINTINI_RDY | RAM_DL_SEL`。
+- 实板下载 v15.2 payload 20842 字节，耗时 120 ms；`MCUFWDL=0x070505c6`，`WINTINI_RDY` 置位；旧版上游 v4.0 固件仍可作为 fallback 验证。
 - 上电后芯片识别为 `sys_cfg=0x10441523`（`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R`），已修正 M1 未上电读值的误判。
 - 连续 5 次 `insmod` / `rmmod`，每次完整执行上电 -> 识别 -> 下载固件 -> 下电，全部成功；`checkpatch.pl` 全部通过。
 
@@ -204,9 +204,9 @@
 **实现与验证记录**
 
 - 实现 `platform/rtl8189ftv_efuse.c`：SMIC `EFUSE_TEST[11]` 处理、`EFUSE_ACCESS=0x69` 解锁、物理字节读取、两级 header 解析到 512 字节 logical map；解析 `0x11A` MAC、`0x10` TX 功率、`0xB8` channel plan、`0xB9` crystal cap；eFuse MAC 无效时优先 `device_get_mac_address()` 读取 DT `local-mac-address`，两者都无效才 `eth_random_addr()`。
-- 实板 eFuse 实际内容：物理 18 字节（section 0/1，`rtl_id=0x8129`），`0x11A` 为 `0xff`；OpenWrt 启动的 U-Boot 从 H5 SID 派生并在 `wifi@1` DT 节点写入 `local-mac-address=12:01:36:7c:3a:04`，驱动读取该 DT MAC 作为稳定地址，仅无 DT MAC 时随机；TX 功率采用默认值（CCK `0x22`、HT40 `0x27`，diff `-1`），crystal cap 默认 `0x20`，channel plan `0xff`。不要硬编码固定 MAC。
-- 实现 `platform/rtl8189ftv_mac.c`：移植 `rtl8xxxu` 的 `rtl8188f_mac_init_table`（101 项）、`rtl8189ftv_mac_init_queues()`（SDIO 三队列 page 分配、TX/RX 边界、`REG_TRXDMA_CTRL` 优先级、`PBP=0x11`、`RX_DRVINFO_SZ=4`、自动 LLT 轮询）。实板 LLT 初始化成功。
-- 实现 `platform/rtl8189ftv_phy.c`：移植 `rtl8xxxu` 的 PHY/AGC/RadioA 表（cut B 选择 `cut_b_radioa_init_table`）、RF 3-wire 读写、crystal cap、LC 校准、TX 功率、spur calibration、20/40 MHz 信道配置；cut B 初始化成功。
+- 实板 eFuse 实际内容：物理 18 字节（section 0/1，`rtl_id=0x8129`），`0x11A` 为 `0xff`；OpenWrt 启动的 U-Boot 从 H5 SID 派生并在 `wifi@1` DT 节点写入 `local-mac-address=12:01:36:7c:3a:04`，驱动读取该 DT MAC 作为稳定地址，仅无 DT MAC 时随机；2026-12-22 按 v5.15.6 PG 默认表修正无效功率段：CCK `0x22`、HT40 `0x27`、`ofdm_diff=+4`、`ht20_diff=+2`（原实现误按 `0xff` 符号扩展为 `-1`），crystal cap 默认 `0x20`，channel plan `0xff`。不要硬编码固定 MAC。
+- 实现 `platform/rtl8189ftv_mac.c`：在原 `rtl8xxxu` 表基础上按 Realtek v5.15.6 SDIO/cut-B 同步为 108 项 `array_mp_8188f_mac_reg`，保留 `rtl8189ftv_mac_init_queues()`（SDIO 三队列 page 分配、TX/RX 边界、`REG_TRXDMA_CTRL` 优先级、`PBP=0x11`、`RX_DRVINFO_SZ=4`、自动 LLT 轮询）；补充 `BCNTCFG=0x4413`、`DRVERLYINT=0x05`、`SECONDARY_CCA_CTRL=0x03`、`0x976=0`。实板 LLT 初始化成功。
+- 实现 `platform/rtl8189ftv_phy.c`：同步 v5.15.6 SDIO/cut-B PHY/AGC/RadioA 表（207/107 项）、RF 3-wire 读写、crystal cap、LC 校准、TX 功率、20/40 MHz 信道配置；修正 SDIO 专用 RF `0x1B=0x00c6c`、`0x1C=0x00800/0`；按 v5.15.6 补全 spur/notch `C40[28:24]/BIT9`、`D40/D44/D4C`、`D2C BIT28` 并在非 notch 时关闭；HT40 使用中心信道做 RF 通道、spur 和功率分组；BB 表写每条后增加 1 µs 延迟。
 - 实现 `wifi/mac80211/rtl8189ftv_ops.c`：注册 2.4 GHz 14 信道、HT20 SGI、1T1R MCS 0–7、可用天线 1T1R、STA/managed 模式，配置 `start` / `stop` / `config` / `add_interface` / `remove_interface` / `configure_filter` / `tx`（M3 仅占位，TX 在 M5 实现）及 mac80211 emulated chanctx 回调。注意 backports 6.18 的 `ieee80211_alloc_hw_nm()` 强制要求 `tx/start/stop/config/add_interface/remove_interface/configure_filter/wake_tx_queue`，且无自有 chanctx 实现时必须显式使用 `ieee80211_emulate_*_chanctx`。
 - 实板验证：`iw phy` 显示 2.4 GHz 1–14 信道、HT20 SGI、MCS 0–7、`Available Antennas: TX 0x1 RX 0x1`；默认信道 6 配置读回 `RF_MODE_AG=0x000c06`、`TX_AGC=0x26262626`；添加 monitor 接口后依次设置信道 1/11/6，读回 `0x000c01`/`0x000c0b`/`0x000c06`，`start`/`stop` 正常；连续 5 次 `insmod` / `rmmod` 无 WARN/oops；`checkpatch.pl` 全部通过。
 
@@ -345,7 +345,7 @@
   - 未实现 AMPDU/AMSDU（单帧发送），TCP 吞吐受单帧及无线环境影响；
   - 未实现硬件 TX report，当前 TX 完成采用乐观 ACK 上报，速率控制拿不到真实重传/失败信息；
   - 仅 STA 模式与软件加密，无 AP 模式、硬件 CAM 加密、省电模式（AP 模式与硬件 CAM 已在 M6 完成；省电/聚合留待 M7）；
-  - 新烧录的固件镜像未包含 `rtlwifi/rtl8188fufw.bin`，模块开机自动加载会失败；需将固件放入 `/lib/firmware/rtlwifi/`（本板已手动安装并验证）。
+  - 新烧录的固件镜像未包含 `rtlwifi/rtl8189ftv_fw.bin`/`rtlwifi/rtl8188fufw.bin`，模块开机自动加载会失败；需将固件放入 `/lib/firmware/rtlwifi/`（本板已手动安装并验证）。
   - 若板上 `/etc/config/wireless` 存在自动管理的 `radio0`，netifd 可能创建/移除 `wlan0` 干扰手动测试；手动测试前可临时 `uci set wireless.radio0.disabled=1 && uci commit wireless && wifi reload`，测试后恢复。
 
 ---
@@ -451,6 +451,23 @@
 5. **RX**：SDIO IRQ 读/清 `HISR` 但保持 `HIMR` 使能，随后调度高优先级 worker；修复 `RX0_REQ_LEN` CMD52 读低字节为 0 时需再读 1 字节并相加的硬件行为，否则请求截断导致后续描述符错位；C2H（`rpt_sel=1`）描述符仅按 `pkt_len` 前进；worker drain 上限 256。
 6. **能力调整**：AP 实测 `TX_AMSDU`/`SUPPORTS_AMSDU_IN_AMPDU`/`SUPPORT_FAST_XMIT` 丢包偏高，M9 默认移除，仅保留 `SIGNAL_DBM` + `AMPDU_AGGREGATION`。
 7. **验证**：AP WPA2-CCMP（信道 11，拥挤 2.4G，主机内置 `wlp0s20f3`）双向 TCP 14–27 Mbps、UDP 板→主机约 22 Mbps 0% 丢包；RX `drop=0 invalid=0`；AP 运行中热卸载无 WARN/oops；`make clean && make` 无 warning，`checkpatch` 0 errors/0 warnings/0 checks。
+
+### M10：Realtek v5.15.6 参考同步与 v15.2 固件（已完成）
+
+**目标**：以 `../rtl8189FS_linux_v5.15.6-11-g51d21ab4e.20230207` 为参考改进驱动初始化、40MHz/SDIO RF、率控配置，并把最新 NIC 固件保存到仓库加载。
+
+**完成内容与验证**
+
+- 固件：从 v5.15.6 `hal/rtl8188f/hal8188f_fw.c` 的 `array_mp_8188f_fw_nic` 导出 `firmware/rtl8189ftv_fw.bin`（20874 字节，header `0x88f1`/ver `0x000f`/subver `0x0002`，SHA256 `ac0bb7ff...705ae`）；驱动优先加载 `rtlwifi/rtl8189ftv_fw.bin`，`-ENOENT` 回退 `rtlwifi/rtl8188fufw.bin`；`MODULE_FIRMWARE()` 声明两者。
+- MAC：tables 同步 v5.15.6 SDIO/cut-B（108 项）；`mac_init_tx()` 补 `BCNTCFG=0x4413`、`DRVERLYINT=0x05`、`SECONDARY_CCA_CTRL=0x03`、`0x976=0`；AP 启动补 `RD_CTRL+1=0x6f`、`RXTSF_OFFSET_CCK/OFDM=0x50`；short preamble ACK 改用 `WMAC_TRXPTCL_CTL+2 BIT1`。
+- PHY/RF：tables 同步 v5.15.6 SDIO/cut-B（PHY 207 项、AGC/RadioA 107 项）并加 1 µs 写间隔；修正 SDIO RF `0x1b=0x00c6c`、40MHz `0x1c=0x00800`；补全 spur notch `C40` 设置与关闭；HT40 统一使用中心信道（RF/spur/TX power）。
+- eFuse：无效 2.4G 功率段采用 v5.15.6 PG 默认值：CCK `0x22`、HT40 `0x27`、`ofdm_diff=+4`、`ht20_diff=+2`。
+- H2C：`0x40` byte2 设置 `DISPT(BIT6)|DISRA(BIT7)`，mac80211 `minstrel_ht` 选速，禁用固件 RA/power training。
+- 实板（Orange Pi Zero Plus，OpenWrt 25.12.7，内核 6.12.122）：
+  - `using firmware rtlwifi/rtl8189ftv_fw.bin (20874 bytes)`，`sig=0x88f1 ver=0x000f subver=0x0002`，下载 payload 20842 字节耗时 120 ms，`MCUFWDL=0x070505c6`；
+  - AP 启动成功、WPA2/SAE-compat 客户端关联、survey dump 正常；HT20（信道 6、hostapd 因 OBSS 回落到 20MHz）单流原始 TCP 约 22.2 Mbps（板→主机）/31.5 Mbps（主机→板）；
+  - 强制 HT40（`noscan=1`）时 `iw dev` 显示 width 40MHz、station 上报 150/135 Mbps MCS7 40MHz short GI，说明 40MHz 基带/RF/描述符路径可用；测试环境信道 6 busy ~59%/OBSS 严重，HT40 实际吞吐波动 10–18 Mbps，低于 HT20 属干扰与频宽代价；
+  - 观察到 `beacon valid timeout` 仍偶发（不影响 AP/数据路径），作为后续单独的 beacon 轮询/valid 位清理优化项。
 
 ---
 

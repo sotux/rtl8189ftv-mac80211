@@ -231,3 +231,14 @@ hostapd: phy0-ap0: AP-DISABLED
   - 其余 channel 4–13 同样具有 noise/active/busy 数据
 - `debug=16` 采样日志确认 CLM 结果（例：`ch=9 result=1838/4000 busy=46%`、`ch=12 result=2643/4000 busy=66%`，4 µs 计数换算合理）。
 - 该实现为 802.11k 的 channel load/noise 类报告提供驱动数据源；hostapd ACS 已实际使用 survey-based 选信道。
+
+## 13. v5.15.6 参考同步后的补充验证（2026-12-22）
+
+- 固件：从 Realtek `rtl8189FS_linux_v5.15.6-11-g51d21ab4e.20230207` 导出 `firmware/rtl8189ftv_fw.bin`（20874 字节，ver `0x000f` subver `0x0002`）；驱动优先加载 `rtlwifi/rtl8189ftv_fw.bin`，缺失回退 `rtlwifi/rtl8188fufw.bin`。
+- 实板验证（Orange Pi Zero Plus，OpenWrt 25.12.7 / Linux 6.12.122，AP `sae-compat`，信道 6）：
+  - `using firmware rtlwifi/rtl8189ftv_fw.bin (20874 bytes)`、`sig=0x88f1 ver=0x000f subver=0x0002`、`firmware downloaded: 20842 bytes ... 120 ms`、`MCUFWDL=0x070505c6`；
+  - eFuse 无效功率段采用 v5.15.6 默认值后 dmesg 显示 `ofdm_diff=4 ht20_diff=2`，信道 6 20MHz `TX_AGC=0x2b2b2b2b`；MAC 初始化 108 项；
+  - `iw dev` 正常，`iw dev <ap> survey dump` 输出 13 个信道的 noise/active/busy；主机 `wlp0s20f3` 关联 `authorized: yes`，station 上报 MCS7 72.2/65 Mbps short GI；
+  - 原始单流 TCP（32 MiB，自建静态 `nettest`，因板上 iperf3 3.22 在本内核报 `/dev/urandom: Bad address`）：HT20 板→主机 22.2 Mbps、主机→板 31.5 Mbps（同环境此前用户 iperf3 HT20 约 23.9/25.8 Mbps，RX 明显提升）；
+  - 强制 HT40（临时 `noscan=1`）时 `iw dev` width 40MHz、station 上报 150/135 Mbps MCS7 40MHz short GI；信道 6 busy ~59%、OBSS 严重，HT40 实测吞吐 10–18 Mbps 波动，不能简单与 HT20 对比；测试后已删除 `noscan`，恢复默认 HT40 配置（hostapd OBSS 自动回落 HT20）。
+- 备注：`beacon valid timeout` 警告仍偶发，不影响 AP 启动、关联与数据路径，留作后续单独优化。

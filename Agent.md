@@ -9,7 +9,8 @@
 将 Orange Pi Zero Plus（Allwinner H5）板载的 Realtek RTL8189FTV（SDIO，芯片代号 RTL8188F）无线网卡，从专有驱动 `rtl8189fs` 重写为原生 Linux `mac80211` 驱动。
 
 - 本仓库：`$HOME/projects/rtl8189fs/rtl8189ftv-mac80211`
-- 厂商驱动只读参考：`$HOME/projects/rtl8189fs/rtl8189ES_linux`（版本 `v5.7.9_35795.20191128`）
+- 原厂商驱动只读参考：`$HOME/projects/rtl8189fs/rtl8189ES_linux`（版本 `v5.7.9_35795.20191128`）
+- 当前 Realtek 参考源码：`$HOME/projects/rtl8189fs/rtl8189FS_linux_v5.15.6-11-g51d21ab4e.20230207`（版本 `v5.15.6-11-g51d21ab4e.20230207`）
 - OpenWrt 源码：`$HOME/projects/openwrt`（当前分支 `openwrt-25.12.7-cust`，内核 `6.12.122`）
 
 **只允许修改本仓库。** 除非用户明确要求，不要修改 `rtl8189ES_linux` 或 `openwrt` 中的任何文件。
@@ -46,8 +47,8 @@
 - 板上实际枚举路径为 `/sys/bus/sdio/devices/mmc0:0001:1`（Linux host 编号，DT 节点 `mmc@1c10000/wifi@1`）。
 - SDIO ID：`0x024c:0xF179`，厂商驱动 `driver_data = RTL8188F`。
 - 实板芯片识别（必须在上电后读取）：`REG_SYS_CFG=0x10441523`，`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R`。未上电时读取可能得到误导值（如 `0x4415xxxx`/`cut=A` 或 `0`）。
-- 固件：上游 `rtlwifi/rtl8188fufw.bin`（payload 20988 字节，ver `0x0004`）已在实板验证可下载；下载后 `MCUFWDL=0x070505c6`，`WINTINI_RDY` 置位。板上需手动放置到 `/lib/firmware/rtlwifi/`（OpenWrt 未启用固件包；由本驱动打包的固件镜像也可能自动加载 `rtl8189ftv` 但缺少该文件，需提前放入）。
-- 本板 eFuse：物理内容仅 18 字节（两个 section，logical map 0x000–0x00f，`rtl_id=0x8129`），`0x11A` MAC 地址为 `0xff`，channel plan/tx power/crystal 字段为空；驱动在 eFuse MAC 无效时读取 SDIO 设备 DT 节点的 `local-mac-address`（U-Boot sunxi 由 H5 SID CRC32 生成并写入，本板为 `12:01:36:7c:3a:04`；eth0 为 `02:01:36:7c:3a:04`），无 DT MAC 时才回退随机 MAC；TX 功率使用默认值（CCK `0x22`、HT40 `0x27`），crystal cap 默认 `0x20`。
+- 固件：优先加载仓库内 `firmware/rtl8189ftv_fw.bin`（Realtek v5.15.6 `array_mp_8188f_fw_nic`，20874 字节，header ver `0x000f`/subver `0x0002`，payload 20842 字节，SHA256 `ac0bb7ff18693b85ffbe7bdc03dde04595e9c0456f5f962b5f25a8d7580705ae`）。实板验证：`using firmware rtlwifi/rtl8189ftv_fw.bin (20874 bytes)`、`firmware header: sig=0x88f1 ver=0x000f subver=0x0002`、`firmware downloaded: 20842 bytes ... 120 ms`、`MCUFWDL=0x070505c6`。若文件不存在回退 `rtlwifi/rtl8188fufw.bin`（上游 v4.0）。板上需将 `firmware/rtl8189ftv_fw.bin` 放到 `/lib/firmware/rtlwifi/`。
+- 本板 eFuse：物理内容仅 18 字节（两个 section，logical map 0x000–0x00f，`rtl_id=0x8129`），`0x11A` MAC 地址为 `0xff`，channel plan/tx power/crystal 字段为空；驱动在 eFuse MAC 无效时读取 SDIO 设备 DT 节点的 `local-mac-address`（U-Boot sunxi 由 H5 SID CRC32 生成并写入，本板为 `12:01:36:7c:3a:04`；eth0 为 `02:01:36:7c:3a:04`），无 DT MAC 时才回退随机 MAC；2.4G 功率段无效时按 v5.15.6 PG 默认值：CCK `0x22`、HT40 base `0x27`、`ofdm_diff=+4`、`ht20_diff=+2`（不要再用 `-1`），crystal cap 默认 `0x20`。
 - SDIO RX/中断要点（M4 已验证）：
   - 本地寄存器：`SDIO_REG_HIMR=0x0014`、`HISR=0x0018`、`RX0_REQ_LEN=0x001C`（local device 0，偏移即 CMD52 地址）；HIMR 只需 `RX_REQUEST=BIT(0)`。
   - `sdio_claim_irq` 回调运行在 SDIO 核心线程中且 **host 已被 claim**，回调内不可调用会 `sdio_claim_host()` 的寄存器读写封装；M9 起回调中用 CMD52 读 `HISR` 并清除其状态位，**保持 `HIMR` 使能**（不写 HIMR=0，避免边沿丢失），随后 `queue_work(rtl->wq, &rx_work)`；worker 轮询 `RX0_REQ_LEN` 并读取 RX FIFO。`rx_stop`/cleanup 才写 `HIMR=0` 并 `cancel_work_sync`。
@@ -62,7 +63,8 @@
   - SDIO TX FIFO：`ftaddr=(device_id<<13)|((RND4(len)>>2)&0x1fff)`，长度大于 512 字节时按 512 字节向上取整后单次 CMD53 写入。
   - 页/OQT 流控：本地 `SDIO_REG_FREE_TXPG=0x20` 读 8 字节，偶数字节依次 HI/MID/LO/PUB；`AC_OQT_FREEPG=0x2a` 为 AC OQT 空闲计数；每帧所需页数 `DIV_ROUND_UP(skb->len,128)`。页不足时必须在 workqueue 中轮询/延迟重试，不能阻塞 `.tx` 原子上下文；本地寄存器 4 字节对齐访问可用 CMD53 加速。
   - STA 管理寄存器：`REG_MACID=0x610`（本机 MAC）、`REG_BSSID=0x618`、`REG_MSR=0x102`（linktype）、`REG_RESPONSE_RATE_SET=0x440`、`REG_INIRTS_RATE_SEL=0x480`、`REG_BCN_PSR_RPT=0x6a8`。
-  - H2C：`REG_HMTFR=0x1cc`、`HMBOX_0=0x1d0`、`HMBOX_EXT0=0x1f0`，4 个 mailbox；媒体状态命令 `0x01`（厂商 MLME STA 使用 `BIT(0)|(H2C_MSR_ROLE_AP=2 << 4)`）、MACID 配置命令 `0x40`（`ramask` 来自 `supp_rates` 与 HT MCS `rx_mask`）。
+  - H2C：`REG_HMTFR=0x1cc`、`HMBOX_0=0x1d0`、`HMBOX_EXT0=0x1f0`，4 个 mailbox；媒体状态命令 `0x01`（厂商 MLME STA 使用 `BIT(0)|(H2C_MSR_ROLE_AP=2 << 4)`）、MACID 配置命令 `0x40`（payload byte2 `BW[1:0] | DISPT(BIT6) | DISRA(BIT7)`，当前置 `DISPT|DISRA`，由 mac80211 选速且禁用固件 power training；`ramask` 来自 `supp_rates` 与 HT MCS `rx_mask`）。
+  - AP 启动补充（v5.15.6）：`start_ap` 写 `REG_RD_CTRL+1(0x525)=0x6f`、`RXTSF_OFFSET_CCK/OFDM(0x55e/0x55f)=0x50`；short preamble ACK 写 `REG_WMAC_TRXPTCL_CTL+2(0x66a) BIT(1)`（不再写 `RRSR BIT23`）。
   - WPA2 首期走 mac80211 软件加密（M6 已改为 16 项 CAM 硬件加密）；M8 已实现 `.ampdu_action`，不再使用返回 `-EOPNOTSUPP` 的占位桩。
   - M8 起支持 AMPDU/AMSDU 与硬件 TX report；聚合数据帧仍以 `TX_STAT_AMPDU` 乐观完成，未聚合的 `REQ_TX_STATUS` 帧按 C2H 报告完成，详见 M8 要点。
 - AP / Beacon 要点（M6 已验证）：
@@ -137,12 +139,14 @@ SDIO 初始化参考 `os_dep/linux/sdio_intf.c`：`sdio_enable_func()`、`sdio_s
 
 ### 4.2 固件
 
-- 厂商内嵌固件：`../rtl8189ES_linux/hal/rtl8188f/hal8188f_fw.c`
-  - `array_mp_8188f_fw_nic`：20306 字节（含 32 字节头），版本 `0x000e`，签名 `0x88F1`
+- 本仓库当前固件：`firmware/rtl8189ftv_fw.bin`，来自 `../rtl8189FS_linux_v5.15.6-11-g51d21ab4e.20230207/hal/rtl8188f/hal8188f_fw.c` 的 `array_mp_8188f_fw_nic`：
+  - 20874 字节（32 字节头 + 20842 字节 payload），签名 `0x88F1`，version `0x000f`，subversion `0x0002`（15.2），日期 05/10 11:05；
+  - SHA256 `ac0bb7ff18693b85ffbe7bdc03dde04595e9c0456f5f962b5f25a8d7580705ae`，MD5 `3d213cc1cfd0cae7afaaacc489df9f94`；
   - 固件头：`RT_8188F_FIRMWARE_HDR`（`include/rtl8188f_hal.h`），判断 `(signature & 0xFFF0) == 0x88F0` 后跳过 32 字节。
-- 上游 linux-firmware：`rtlwifi/rtl8188fufw.bin`（21020 字节，版本 `0x0004`），本机位于：
+- 旧厂商历史固件：`../rtl8189ES_linux/hal/rtl8188f/hal8188f_fw.c`，`array_mp_8188f_fw_nic` 20306 字节（版本 `0x000e`）。
+- 上游 linux-firmware 回退固件：`rtlwifi/rtl8188fufw.bin`（21020 字节，版本 `0x0004`），本机位于：
   `$HOME/projects/openwrt/build_dir/target-aarch64_cortex-a53_musl/linux-firmware-20261019/rtlwifi/rtl8188fufw.bin`
-- OpenWrt 当前未启用 `CONFIG_PACKAGE_rtl8188fu-firmware`。测试可手动 `scp` 到板子 `/lib/firmware/rtlwifi/`，或在 OpenWrt 配置中启用该包。
+- 驱动优先 `request_firmware("rtlwifi/rtl8189ftv_fw.bin")`，缺失时自动回退 `rtlwifi/rtl8188fufw.bin`。OpenWrt 当前未配置打包该固件，测试可手动 `scp` 到板子 `/lib/firmware/rtlwifi/`；OpenWrt package 集成时需安装 `firmware/rtl8189ftv_fw.bin` 并更新 `PKG_SOURCE_VERSION`/`PKG_MIRROR_HASH`。
 - 下载流程参考 `rtl8188f_FirmwareDownload()`：
   1. 判断并复位正在运行的 8051（`REG_MCUFWDL` 的 `RAM_DL_SEL`）；
   2. `_FWDownloadEnable(TRUE)`；
@@ -350,7 +354,7 @@ modinfo rtl8189ftv.ko 2>/dev/null || true
 # OpenWrt Dropbear 通常没有 sftp-server，OpenSSH 9+ 需用 -O 走传统 scp 协议
 scp -O rtl8189ftv.ko root@192.168.1.1:/tmp/
 # 仅首次或更新固件时需要：
-scp -O rtl8188fufw.bin root@192.168.1.1:/lib/firmware/rtlwifi/
+scp -O firmware/rtl8189ftv_fw.bin root@192.168.1.1:/lib/firmware/rtlwifi/
 ```
 
 ### 7.2 禁用旧驱动并加载
@@ -406,7 +410,7 @@ insmod /tmp/rtl8189ftv.ko
 ## 8. 已知陷阱
 
 1. **mac80211 版本错配**：OpenWrt 用 backports 6.18.67，不是内核 6.12.122 自带版本。API 结构体、能力标志和头文件路径都以 backports 为准；不要直接复制内核 6.12 的 `mac80211.h` 用法而不验证。
-2. **固件版本差异**：厂商内嵌固件（v0x000e，20306 字节）与上游 `rtl8188fufw.bin`（v0x0004，21020 字节）不同。上游驱动 `rtl8xxxu` 使用上游固件，但 RTL8189FTV 为 SDIO 变体，需实板验证；不要假设二者完全等价。
+2. **固件版本差异**：当前默认固件为 Realtek v5.15.6 导出的 `rtlwifi/rtl8189ftv_fw.bin`（v15.2，20874 字节），回退固件为上游 `rtl8188fufw.bin`（v0x0004，21020 字节）；旧厂商内嵌固件为 v0x000e（20306 字节）。三者不同，不要假设完全等价；升级后需重载驱动确认 dmesg 中加载的固件文件名、版本和下载耗时。
 3. **固件头与边界**：下载前必须检测并剥离 32 字节头；不能把整个数组直接下载。
 4. **描述符大小/偏移**：8188F 的 TX descriptor 是 40 字节，RX status 是 24 字节，均小端位域；不要误用 8188E 的 32 字节或 8822 的 48 字节布局。
 5. **SDIO 地址空间**：寄存器访问走 `0x1026`（IOREG），本地控制寄存器走 `0x1025`，TX/RX FIFO 分别走 `0x1031`–`0x1034`；地址转换错误通常表现为读回 `0xffffffff`/超时。
@@ -432,6 +436,9 @@ insmod /tmp/rtl8189ftv.ko
 25. **HZ=100 的延迟陷阱**：OpenWrt 内核 `CONFIG_HZ=100`，`msecs_to_jiffies(2)` 实际是 10 ms；TX work/OQT 等待不要用毫秒级 delayed_work 重试，改为 worker 内 `usleep_range()` 轮询或立即重排。
 26. **A-MPDU 子帧没有 PHY status**：A-MPDU 中仅第一个 MPDU 的 RX descriptor 置 `phy_stats=1`，后续子帧 `phy_stats=0`（driver info 内容无效）。不要给缺失 PHY status 的帧填 `-95` 或任何默认值，必须置 `RX_FLAG_NO_SIGNAL_VAL`，否则 mac80211 会用它更新 station `last_signal`/EWMA，OpenWrt 页面会出现 -30 → -95 dBm 的假跳变。CCK RSSI 解析非法 `lna_idx` 也要标记无效。
 27. **快速重连时序**：重启 `wpa_supplicant` 快速重连时若等待过短，可能遇到对端认证/关联响应超时（重试即可成功）；稳定性测试使用 ≥4 秒间隔并确认 wpa_supplicant 进程与前一次 scan/连接已退出，避免把测试时序问题误判为驱动挂死。
+28. **SDIO RF 带宽寄存器与 USB 不同**：`PHY_RF6052SetBandwidth8188F` 对 SDIO 要求 RF `0x1B=0x00c6c`、40MHz RF `0x1C=0x00800`、20MHz `0x1C=0`；USB 对应值为 `0x01c6c`/`0x01000`，不能混用。另外 HT40 的 RF 通道/ spur 校准/功率分组使用中心信道（如主信道 6 + 上邻 40MHz 的中心信道为 8），不要用主信道覆盖 RF 0x18。
+29. **Spur/notch C40 配置**：v5.15.6 的 `phy_SpurCalibration_8188F` 在 `do_notch` 时需按中心信道写 `C40[28:24]`（ch5/13=0xB、6=4、7=3、8=0xA、11=0x19、14=5）并置 `C40 BIT9=1`、`D2C BIT28=1`，同时清 `D40/D44/D4C` 中其他通道；非 notch 时必须清 `C40 BIT9=0`、`D2C BIT28=0`，不要保留常开 notch。
+30. **H2C 0x40 的 DISPT/DISRA**：mac80211 负责软件选速时要置 payload byte2（驱动 `cmd[3]`）`BIT6|BIT7`（DISPT+disRA）及 `BIT0` 40MHz；否则固件 RA/功率训练会与 mac80211 冲突。注意 `cmd[0]` 仍是 H2C command ID `0x40`，payload 从 `cmd[1]` 开始（vendor 约定）。
 
 ---
 

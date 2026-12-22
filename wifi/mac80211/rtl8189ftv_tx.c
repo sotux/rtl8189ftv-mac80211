@@ -32,6 +32,10 @@
 #define RTL8189FTV_REG_HMBOX_EXT0		0x01f0
 #define RTL8189FTV_REG_MSR			0x0102
 #define RTL8189FTV_REG_FWHW_TXQ_CTRL		0x0420
+#define RTL8189FTV_REG_WMAC_TRXPTCL_CTL		0x0668
+#define RTL8189FTV_REG_RD_CTRL			0x0524
+#define RTL8189FTV_REG_RXTSF_OFFSET_CCK		0x055e
+#define RTL8189FTV_REG_RXTSF_OFFSET_OFDM		0x055f
 #define RTL8189FTV_REG_RESPONSE_RATE_SET	0x0440
 #define RTL8189FTV_REG_INIRTS_RATE_SEL		0x0480
 #define RTL8189FTV_REG_EDCA_VO_PARAM		0x0500
@@ -64,6 +68,8 @@
 
 #define RTL8189FTV_H2C_MEDIA_STATUS_RPT		0x01
 #define RTL8189FTV_H2C_MACID_CFG		0x40
+#define RTL8189FTV_H2C_MACID_CFG_DISPT		BIT(6)
+#define RTL8189FTV_H2C_MACID_CFG_DISRA		BIT(7)
 #define RTL8189FTV_H2C_ROLE_STA			1
 #define RTL8189FTV_H2C_ROLE_AP			2
 
@@ -105,7 +111,7 @@
 #define RTL8189FTV_TX_RATE_24M			8
 
 #define RTL8189FTV_RESPONSE_RATE_BITMAP_ALL	0x000fffff
-#define RTL8189FTV_RSR_ACK_SHORT_PREAMBLE	BIT(23)
+#define RTL8189FTV_ACK_SHORT_PREAMBLE		BIT(1)
 
 #define RTL8189FTV_BCN_CTRL_MBSSID		BIT(1)
 #define RTL8189FTV_BCN_CTRL_TX_RPT		BIT(2)
@@ -1088,7 +1094,10 @@ static int rtl8189ftv_tx_h2c_rate_mask(struct rtl8189ftv_dev *rtl, u8 macid,
 	cmd[0] = RTL8189FTV_H2C_MACID_CFG;
 	cmd[1] = macid;
 	cmd[2] = (rate_id & 0x1f) | (sgi ? BIT(7) : 0);
-	cmd[3] = ht40 ? BIT(0) : 0;
+	/* mac80211 drives rate selection; 8188F has no power training. */
+	cmd[3] = RTL8189FTV_H2C_MACID_CFG_DISPT |
+		 RTL8189FTV_H2C_MACID_CFG_DISRA |
+		 (ht40 ? BIT(0) : 0);
 	cmd[4] = ramask & 0xff;
 	cmd[5] = (ramask >> 8) & 0xff;
 	cmd[6] = (ramask >> 16) & 0xff;
@@ -1195,21 +1204,21 @@ static int rtl8189ftv_tx_set_slot_time(struct rtl8189ftv_dev *rtl,
 static int rtl8189ftv_tx_set_ack_preamble(struct rtl8189ftv_dev *rtl,
 					  bool short_preamble)
 {
-	u32 val;
+	u8 val;
 	int ret;
 
-	ret = rtl8189ftv_sdio_read32(rtl,
-				     RTL8189FTV_REG_RESPONSE_RATE_SET, &val);
+	ret = rtl8189ftv_sdio_read8(rtl,
+				    RTL8189FTV_REG_WMAC_TRXPTCL_CTL + 2, &val);
 	if (ret)
 		return ret;
 
 	if (short_preamble)
-		val |= RTL8189FTV_RSR_ACK_SHORT_PREAMBLE;
+		val |= RTL8189FTV_ACK_SHORT_PREAMBLE;
 	else
-		val &= ~RTL8189FTV_RSR_ACK_SHORT_PREAMBLE;
+		val &= ~RTL8189FTV_ACK_SHORT_PREAMBLE;
 
-	return rtl8189ftv_sdio_write32(rtl,
-				       RTL8189FTV_REG_RESPONSE_RATE_SET, val);
+	return rtl8189ftv_sdio_write8(rtl,
+				      RTL8189FTV_REG_WMAC_TRXPTCL_CTL + 2, val);
 }
 
 static int rtl8189ftv_tx_start_beacon(struct rtl8189ftv_dev *rtl)
@@ -1362,7 +1371,19 @@ static int rtl8189ftv_tx_init_ap_regs(struct rtl8189ftv_dev *rtl)
 	if (ret)
 		return ret;
 	val &= ~RTL8189FTV_CCK_CHECK_BCN_PORT_SEL;
-	return rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_CCK_CHECK, val);
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_CCK_CHECK, val);
+	if (ret)
+		return ret;
+
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_RD_CTRL + 1, 0x6f);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_RXTSF_OFFSET_CCK,
+				     0x50);
+	if (ret)
+		return ret;
+	return rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_RXTSF_OFFSET_OFDM,
+				      0x50);
 }
 
 int rtl8189ftv_tx_set_interface(struct rtl8189ftv_dev *rtl,

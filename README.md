@@ -6,6 +6,8 @@
 
 > 当前状态：**M0–M8 及 M9（AP 吞吐修复、现代加密兼容）已完成**——在 M8 AMPDU/硬件 TX report 基础上，M9 修复了导致 AP 吞吐极差的 SDIO/TX/RX 关键问题：TX 描述符不再对单播数据设置 `DISABLE_FB`，默认使用 mac80211 `minstrel_ht` 软件速率控制并正确填写 `USE_DRIVER_RATE`/`TX_RATE`/`SGI`/`RATE_ID`；SDIO TX 支持多帧聚合与 `rtl->wq` 高优先级工作队列；修正 `conf_tx` EDCA AIFS 时间编码与短/长 slot 重算；RX 中断不再屏蔽 `HIMR` 并修复 `RX0_REQ_LEN` 低字节为 0 的硬件读法、C2H 描述符不携带 drvinfo/shift 的解析问题。A-MSDU/`SUPPORT_FAST_XMIT` 在 AP 实测中丢包偏高，M9 默认不再启用（仅保留 `SIGNAL_DBM` + `AMPDU_AGGREGATION`）。实板 AP 模式测试（主机内置 `wlp0s20f3`，1 m 左右，信道 11，拥挤 2.4 GHz 环境）双向 TCP 约 14–27 Mbps（较修复前板→主机约 0.9–1 Mbps 提升 15–20 倍），UDP 板→主机约 22 Mbps 且 0% 丢包；RX `drop=0 / invalid=0`，WPA2-CCMP，AP 运行中热卸载无 WARN/oops；`make clean && make` 无 warning/error，`checkpatch.pl` 通过。测试详情见 [docs/m9-test-report.md](./docs/m9-test-report.md)、[docs/m8-test-report.md](./docs/m8-test-report.md) 与 [docs/m7-test-report.md](./docs/m7-test-report.md)。当前仍不启用 AP/STA 省电、LED/电源管理；本板 eFuse 严重不完整（仅 18 字节物理数据、`0x11A` MAC 为 `0xff`），驱动在 eFuse MAC 无效时读取 U-Boot 通过 `local-mac-address` 传入的 DT MAC（本板为 `12:01:36:7c:3a:04`，由 H5 SID 经 U-Boot CRC32 生成），仅在 DT MAC 也不可用时才回退随机 MAC；crystal cap/TX 功率使用默认值。加密兼容性方面，驱动支持 WPA2/WPA3-SAE/OWE/过渡模式与 802.11w MFP，CCMP 数据走硬件 CAM，BIP 及 CCMP-256/GCMP/GCMP-256 回退 mac80211 软件（H5 AES/CCM/GCM/CMAC CE 加速）。
 >
+> 2026-12-22 进一步以 Realtek 2023 年 `v5.15.6`（`rtl8189FS_linux_v5.15.6-11-g51d21ab4e.20230207`）为参考同步了 SDIO 专用 MAC/BB/RF 初始化表、RF 带宽寄存器、spur/notch 校准、Beacon/Secondary CCA/MAC 寄存器、无效 eFuse 默认 TX 功率和 H2C 速率控制标志（`DISPT|DISRA`）。最新 NIC 固件已保存为仓库内 `firmware/rtl8189ftv_fw.bin`（v15.2，20874 字节），驱动优先加载 `rtlwifi/rtl8189ftv_fw.bin` 并回退 `rtlwifi/rtl8188fufw.bin`；实板 AP 验证显示固件下载成功、`survey` 正常、HT20 原始 TCP 吞吐约 22 Mbps（板→主机）/31 Mbps（主机→板）。
+>
 > 后续所有实现与验证约定见 [Agent.md](./Agent.md)，详细计划见 [docs/implementation-plan.md](./docs/implementation-plan.md)。
 
 ---
@@ -151,6 +153,7 @@ rtl8189ftv-mac80211/
 │       ├── rtl8189ftv_sdio.h
 │       └── rtl8189ftv_sdio.c # SDIO probe/remove、寄存器/FIFO、中断
 ├── firmware/
+│   ├── rtl8189ftv_fw.bin     # Realtek v5.15.6 NIC 固件（v15.2）
 │   └── rtl8189ftv_fw.c       # 固件请求、下载、MCU ready（M2）
 ├── platform/
 │   ├── rtl8189ftv_pwrseq.c   # 上下电序列（M2）
@@ -190,7 +193,8 @@ rtl8189ftv-mac80211/
 | RF 初始化表 | `hal/phydm/rtl8188f/halhwimg8188f_rf.c`：`array_mp_8188f_radioa` |
 | 上电 / 下电序列 | `hal/rtl8188f/Hal8188FPwrSeq.c`、`include/Hal8188FPwrSeq.h` |
 | 信道切换/功率设置 | `hal/rtl8188f/rtl8188f_phycfg.c`：`phy_SwChnl8188F()`、`PHY_SetTxPowerLevel8188F()` |
-| 厂商驱动版本 | `v5.7.9_35795.20191128` |
+| 原厂商驱动参考 | `../rtl8189ES_linux`：`v5.7.9_35795.20191128`（历史参考） |
+| 当前同步参考 | `../rtl8189FS_linux_v5.15.6-11-g51d21ab4e.20230207`：`v5.15.6-11-g51d21ab4e.20230207` |
 | 实板芯片识别（上电后） | `REG_SYS_CFG=0x10441523`：`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R` |
 | AP Beacon 关键寄存器 | `BCN_CTRL=0x550`、`BCN_INTERVAL=0x554`、`ATIMWND=0x55a`、`TSFTR_SYN_OFFSET=0x518`、`DUAL_TSF_RST=0x553`、`CCK_CHECK=0x454`、`FWHW_TXQ_CTRL=0x420`、`TBTT_PROHIBIT=0x540`、`TDECTRL=0x208`、`DWBCN1_CTRL=0x228` |
 | CAM / 安全寄存器 | `CAM_CMD=0x670`、`CAM_WRITE=0x674`、`SECURITY_CFG=0x680`；CAM 16 项（每项 8 个 dword，索引移位 3）；`CR` bit9 使能安全引擎 |
@@ -199,27 +203,36 @@ rtl8189ftv-mac80211/
 
 ## 5. 固件说明
 
-厂商驱动将固件以数组形式内嵌在 `../rtl8189ES_linux/hal/rtl8188f/hal8188f_fw.c`：
+本仓库以 Realtek `v5.15.6` 的 NIC 固件数组 `array_mp_8188f_fw_nic` 导出并提交了可直接加载的固件文件：
 
-| 数组 | 长度 | 说明 |
-| --- | --- | --- |
-| `array_mp_8188f_fw_nic` | 20306 字节 | NIC 正常固件（含 32 字节头，签名 `0x88F1`，版本 `0x000e`） |
-| `array_mp_8188f_fw_wowlan` | 24530 字节 | WoWLAN 固件 |
-| `array_mp_8188f_fw_ap` | 17630 字节 | AP WoWLAN 固件 |
+| 项目 | 值 |
+| --- | --- |
+| 文件 | `firmware/rtl8189ftv_fw.bin` |
+| 大小 | 20874 字节（32 字节头 + 20842 字节 payload） |
+| 固件头 | 签名 `0x88f1`，version `0x000f`，subversion `0x0002`（15.2），日期 05/10 11:05 |
+| SHA256 | `ac0bb7ff18693b85ffbe7bdc03dde04595e9c0456f5f962b5f25a8d7580705ae` |
+| MD5 | `3d213cc1cfd0cae7afaaacc489df9f94` |
+| 来源 | `../rtl8189FS_linux_v5.15.6-11-g51d21ab4e.20230207/hal/rtl8188f/hal8188f_fw.c` |
 
 固件头结构定义在 `include/rtl8188f_hal.h`（`RT_8188F_FIRMWARE_HDR`）。下载前需判断 `(signature & 0xFFF0) == 0x88F0` 并去掉 32 字节头。
 
-上游 `linux-firmware` 中已有同系列固件：
+加载策略：
 
-```text
-$HOME/projects/openwrt/build_dir/target-aarch64_cortex-a53_musl/linux-firmware-20261019/rtlwifi/rtl8188fufw.bin
+- 驱动通过 `request_firmware("rtlwifi/rtl8189ftv_fw.bin")` 优先加载本仓库固件；
+- 若该文件不存在（`-ENOENT`），打印 warning 并自动回退到旧名称 `rtlwifi/rtl8188fufw.bin`（OpenWrt 上游 `linux-firmware` 版本）；
+- `MODULE_FIRMWARE()` 同时声明两个固件名，便于打包工具收集依赖。
+
+当前 OpenWrt 镜像未自动安装 `rtl8189ftv_fw.bin`，部署/测试时执行：
+
+```sh
+scp -O firmware/rtl8189ftv_fw.bin root@192.168.1.1:/lib/firmware/rtlwifi/
 ```
 
-注意：
+说明：
 
-- 该文件为 21020 字节（去掉 32 字节固件头后 payload 20988 字节）、版本 `0x0004`，与厂商内嵌固件（版本 `0x000e`，20306 字节）**不是同一版本**。
-- OpenWrt 当前配置中 `CONFIG_PACKAGE_rtl8188fu-firmware` 未启用。部署时需手动将固件拷贝到板子的 `/lib/firmware/rtlwifi/`，或在 OpenWrt 配置中打开该固件包。
-- 驱动使用 `request_firmware()` 加载 `rtlwifi/rtl8188fufw.bin`；已实板验证上游 `rtl8188fufw.bin` 可成功下载并启动 MCU（`MCUFWDL=0x070505c6`）。如后续发现兼容性问题，可从厂商数组导出二进制固件作为备选（例如 `rtl8189ftv_fw.bin`），并在文档中记录版本与来源。
+- 上游 `rtl8188fufw.bin` 为 21020 字节（payload 20988 字节）、版本 `0x0004`；与 v5.15.6 固件（v15.2）**不是同一版本**。
+- 实板已验证 v15.2 固件下载成功：`firmware downloaded: 20842 bytes, ver=0x000f subver=0x0002, 120 ms`，`MCUFWDL=0x070505c6`。
+- OpenWrt package `packages/rtl8189ftv/Makefile` 需要把 `firmware/rtl8189ftv_fw.bin` 安装到 `/lib/firmware/rtlwifi/rtl8189ftv_fw.bin`，并更新 `PKG_SOURCE_VERSION`/`PKG_MIRROR_HASH`。
 
 ---
 
@@ -307,8 +320,8 @@ rtl8189ftv-y := core/rtl8189ftv_core.o \
 # 1. 上传模块
 scp -O rtl8189ftv.ko root@192.168.1.1:/tmp/
 
-# 2. 如有需要上传固件（先在 OpenWrt 配置中启用 rtl8188fu-firmware 亦可）
-scp -O rtl8188fufw.bin root@192.168.1.1:/lib/firmware/rtlwifi/
+# 2. 上传仓库内 v15.2 固件（缺失时驱动回退 rtlwifi/rtl8188fufw.bin）
+scp -O firmware/rtl8189ftv_fw.bin root@192.168.1.1:/lib/firmware/rtlwifi/
 ```
 
 在开发板上：
@@ -376,7 +389,7 @@ ip addr add 192.168.50.1/24 dev wlan0
 
 > AP 测试注意：主机侧可使用内置无线网卡（如 `wlp0s20f3`）和外置 USB 网卡（如 `wlxa047d762edf1`）做双客户端验证；测试时建议关闭客户端主机 Wi-Fi 省电（`iw dev wlp0s20f3 set power_save off`），否则省电客户端接收广播/组播会出现额外延迟。需要使用主机外置网卡做测试时，结束后应删除临时 NetworkManager profile、恢复原有的 `autoconnect` 设置，并把其中一块网卡恢复到既有 `CHULAI` 或 `CHULAI-2.4G` 连接，确保主机保持联网；不要提交无线密码到仓库。OpenWrt `fw4` 默认只允许 `br-lan` 输入，给独立 `wlan0` 分配测试 IP 时需临时添加允许 `iifname "wlan0"` 的规则，测试后 `/etc/init.d/firewall reload` 清理。
 
-> 若板端 `/etc/config/wireless` 存在由 `netifd` 管理的 `radio0`，开机/`wifi reload` 时可能自动创建或移除 `wlan0` 并干扰手动测试；可临时 `uci set wireless.radio0.disabled=1 && uci commit wireless && wifi reload`，测试后恢复。当前仓库固件镜像默认未带 `rtl8188fufw.bin` 时，需先放入 `/lib/firmware/rtlwifi/`。
+> 若板端 `/etc/config/wireless` 存在由 `netifd` 管理的 `radio0`，开机/`wifi reload` 时可能自动创建或移除 `wlan0` 并干扰手动测试；可临时 `uci set wireless.radio0.disabled=1 && uci commit wireless && wifi reload`，测试后恢复。当前镜像未带固件时，需先将 `firmware/rtl8189ftv_fw.bin` 放入 `/lib/firmware/rtlwifi/`（或回退放置 `rtl8188fufw.bin`）。
 
 ---
 
@@ -444,5 +457,5 @@ ip addr add 192.168.50.1/24 dev wlan0
 - [M7 测试报告](./docs/m7-test-report.md)：加载卸载、连续扫描、STA/AP 长稳、双客户端与优化评估记录。
 - [M8 测试报告](./docs/m8-test-report.md)：AMPDU/AMSDU 与硬件 TX report 实现、STA/AP 验证与已知限制。
 - [M9 测试报告](./docs/m9-test-report.md)：AP 吞吐极差根因修复（TX 描述符、速率控制、SDIO 批处理、EDCA、RX 长度/中断）、实测吞吐与回归。
-- [固件对比报告](./docs/firmware-comparison.md)：OpenWrt 上游、Realtek 厂商源码数组与开源 open-rtl8188-fw 的功能与吞吐对比。
+- [固件对比报告](./docs/firmware-comparison.md)：OpenWrt 上游、Realtek 旧厂商数组、Realtek v5.15.6（v15.2）与开源 open-rtl8188-fw 的功能与吞吐对比。
 - `docs/`：后续开发相关文档（设计说明、寄存器笔记、调试记录、测试报告、计划等）统一放在该目录下。

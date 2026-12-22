@@ -13,6 +13,9 @@
 
 #define RTL8189FTV_FW_HDR_SIZE			32
 
+MODULE_FIRMWARE(RTL8189FTV_FW_NAME);
+MODULE_FIRMWARE(RTL8189FTV_FW_FALLBACK_NAME);
+
 static u16 rtl8189ftv_fw_le16(const u8 *buf)
 {
 	return (u16)buf[0] | ((u16)buf[1] << 8);
@@ -213,6 +216,7 @@ static int rtl8189ftv_fw_free_to_go(struct rtl8189ftv_dev *rtl)
 int rtl8189ftv_fw_download(struct rtl8189ftv_dev *rtl)
 {
 	const struct firmware *fw;
+	const char *fw_name = RTL8189FTV_FW_NAME;
 	const u8 *data;
 	size_t len;
 	unsigned long start;
@@ -223,12 +227,23 @@ int rtl8189ftv_fw_download(struct rtl8189ftv_dev *rtl)
 	int ret;
 
 	ret = request_firmware(&fw, RTL8189FTV_FW_NAME, rtl->dev);
+	if (ret == -ENOENT) {
+		dev_warn(rtl->dev,
+			 "firmware %s not found, falling back to %s\n",
+			 RTL8189FTV_FW_NAME, RTL8189FTV_FW_FALLBACK_NAME);
+		ret = request_firmware(&fw, RTL8189FTV_FW_FALLBACK_NAME, rtl->dev);
+		if (!ret)
+			fw_name = RTL8189FTV_FW_FALLBACK_NAME;
+	}
 	if (ret) {
 		dev_err(rtl->dev,
-			"failed to load firmware %s: %d (install rtl8188fu-firmware or copy to /lib/firmware/rtlwifi/)\n",
+			"failed to load firmware %s: %d (install the bundled rtl8189ftv firmware to /lib/firmware/rtlwifi/)\n",
 			RTL8189FTV_FW_NAME, ret);
 		return ret;
 	}
+
+	dev_info(rtl->dev, "using firmware %s (%zu bytes)\n",
+		 fw_name, fw->size);
 
 	data = fw->data;
 	len = fw->size;

@@ -21,6 +21,8 @@
 #define RTL8189FTV_TX_POWER_INDEX_MAX		0x3f
 #define RTL8189FTV_TX_POWER_INDEX_DEFAULT_CCK	0x22
 #define RTL8189FTV_TX_POWER_INDEX_DEFAULT_HT40	0x27
+#define RTL8189FTV_TX_POWER_DIFF_DEFAULT_OFDM	4
+#define RTL8189FTV_TX_POWER_DIFF_DEFAULT_HT20	2
 #define RTL8189FTV_XTAL_K_DEFAULT		0x20
 
 static int rtl8189ftv_efuse_read_byte(struct rtl8189ftv_dev *rtl, u16 offset,
@@ -262,26 +264,32 @@ static void rtl8189ftv_efuse_parse(struct rtl8189ftv_dev *rtl)
 
 	rtl8189ftv_efuse_select_mac(rtl);
 
-	memcpy(rtl->cck_tx_power_index, txpwr,
-	       sizeof(rtl->cck_tx_power_index));
-	memcpy(rtl->ht40_1s_tx_power_index, txpwr + 6,
-	       sizeof(rtl->ht40_1s_tx_power_index));
-
-	for (i = 0; i < ARRAY_SIZE(rtl->cck_tx_power_index); i++) {
-		if (rtl->cck_tx_power_index[i] > RTL8189FTV_TX_POWER_INDEX_MAX)
+	/* Match the vendor PG default when the 2.4G power segment is invalid. */
+	for (i = 0; i < 11; i++) {
+		if (txpwr[i] > RTL8189FTV_TX_POWER_INDEX_MAX)
+			break;
+	}
+	if (i < 11) {
+		for (i = 0; i < ARRAY_SIZE(rtl->cck_tx_power_index); i++)
 			rtl->cck_tx_power_index[i] =
 				RTL8189FTV_TX_POWER_INDEX_DEFAULT_CCK;
-	}
-
-	for (i = 0; i < ARRAY_SIZE(rtl->ht40_1s_tx_power_index); i++) {
-		if (rtl->ht40_1s_tx_power_index[i] >
-		    RTL8189FTV_TX_POWER_INDEX_MAX)
+		for (i = 0; i < ARRAY_SIZE(rtl->ht40_1s_tx_power_index); i++)
 			rtl->ht40_1s_tx_power_index[i] =
 				RTL8189FTV_TX_POWER_INDEX_DEFAULT_HT40;
+		rtl->ofdm_tx_power_diff =
+			RTL8189FTV_TX_POWER_DIFF_DEFAULT_OFDM;
+		rtl->ht20_tx_power_diff =
+			RTL8189FTV_TX_POWER_DIFF_DEFAULT_HT20;
+	} else {
+		memcpy(rtl->cck_tx_power_index, txpwr,
+		       sizeof(rtl->cck_tx_power_index));
+		memcpy(rtl->ht40_1s_tx_power_index, txpwr + 6,
+		       sizeof(rtl->ht40_1s_tx_power_index));
+		rtl->ofdm_tx_power_diff =
+			rtl8189ftv_sign_extend4(txpwr[11]);
+		rtl->ht20_tx_power_diff =
+			rtl8189ftv_sign_extend4(txpwr[11] >> 4);
 	}
-
-	rtl->ofdm_tx_power_diff = rtl8189ftv_sign_extend4(txpwr[11]);
-	rtl->ht20_tx_power_diff = rtl8189ftv_sign_extend4(txpwr[11] >> 4);
 
 	rtl->channel_plan = map[RTL8189FTV_EFUSE_CHANNEL_PLAN_OFFSET];
 	xtal = map[RTL8189FTV_EFUSE_XTAL_K_OFFSET];
