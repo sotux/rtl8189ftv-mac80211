@@ -111,3 +111,26 @@ AP：OpenWrt `hostapd`，SSID `Orange_Pi`，WPA2-CCMP，信道 11，HT20；客�
 - `iw phy` 显示 `HT20/HT40`、`RX HT40 SGI`。
 - 主机 `wlp0s20f3` 关联后显示 `rx bitrate: 150.0 MBit/s MCS 7 40MHz short GI`（AP→主机 40MHz），双向 iperf3 可正常传输；但当前 2.4GHz 信道 11 周边干扰严重且 40MHz 频宽与邻近 AP 重叠，强制 40MHz 吞吐明显低于 HT20（约 2.8–7.6 Mbps vs HT20 的约 16–24 Mbps），属于环境干扰/频宽代价，不是驱动错误。
 - 恢复 `htmode=HT20` 后回归：链路 72.2 Mbps MCS7，双向 TCP 约 16 Mbps，`signal` -31 dBm / avg -30 dBm，无 RX 丢帧。
+
+## 8. 代码审阅清理与逻辑修正
+
+在 HT40 支持完成后对驱动做了一轮静态审阅，清理死代码并修正以下逻辑问题，已重新编译并实板回归：
+
+- `wifi/mac80211/rtl8189ftv_tx.c`：
+  - `rtl8189ftv_tx_rate_id()` 的 OFDM 位图检测由 `0xf0` 修正为 `0xff0`（完整 bits[11:4]），避免只声明 24M 及以上 OFDM 速率的对端被误判为 B 模式。
+  - rate_id、SGI 与 H2C `0x40` bandwidth 改为按当前接口宽度及 station 自身 HT 能力计算；20MHz-only 的 HT 客户端在 HT40 AP 下不再被配置为 40M rate_id/SGI。
+  - HT 帧在 RTS/CTS 保护时补充 `RTS_SC`（dword5 bits[16:13]）设置。
+  - beacon work 停止时使用 `cancel_delayed_work_sync()`，避免与 worker 并发访问硬件或 interface 状态。
+  - 未上报 TX status 的 skb 释放改用 `ieee80211_free_txskb()`；删除未使用的 `associated` 字段和无用宏。
+- `wifi/mac80211/rtl8189ftv_rx.c`：
+  - RX descriptor 带宽仅在 `bw == 1` 时上报 `RATE_INFO_BW_40`，其他非法值回退 `RATE_INFO_BW_20`。
+  - HISR 在初始化与启停路径也统一使用 CMD52（与中断路径一致，避免 CMD53 访问 HISR 的硬件问题）。
+  - RX drain 达到 256 次预算时重新调度 `rx_work`，防止大突发下残留数据；RX descriptor 清零初始化。
+- `platform/rtl8189ftv_phy.c`：从 HT40 切回 20MHz 时恢复 `CCK0_SIDEBAND`、`DATA_SUBCHANNEL` 和 `RRSR_RSC`，避免残留 40MHz 子信道状态影响后续 20MHz/CCK 收发。
+- `transport/sdio/rtl8189ftv_sdio.c`：probe error path 先取消 TX/RX work 再销毁 workqueue，并在销毁前判断 `rtl->wq` 是否非空。
+
+回归结果：
+
+- `make` 无 warning/error；`checkpatch.pl --no-tree -f` 检查全部修改文件：0 errors / 0 warnings / 0 checks。
+- 板端加载新模块，HT20 AP（信道 11）主机→板卡约 20.3 Mbit/s sender / 13.7 Mbit/s receiver，板卡→主机约 18.6 / 16.1 Mbit/s。
+- 切换 HT40 后 `iw dev` 显示 40MHz，双向可收发；不重载模块切回 HT20 后链路恢复 MCS7 20MHz，双向约 17.6 / 12.3 与 18.4 / 16.4 Mbit/s，`rx stop` 无 `invalid`/`drop`，无 WARN/oops，`signal` 保持 -28 dBm 左右。

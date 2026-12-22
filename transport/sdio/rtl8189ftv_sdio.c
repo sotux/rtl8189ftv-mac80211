@@ -659,7 +659,7 @@ static int rtl8189ftv_probe(struct sdio_func *func,
 	ret = rtl8189ftv_crypto_init(rtl);
 	if (ret) {
 		dev_err(&func->dev, "crypto init failed: %d\n", ret);
-		goto err_wq_cleanup;
+		goto err_tx_cleanup;
 	}
 
 	ret = rtl8189ftv_wifi_register(rtl);
@@ -676,13 +676,14 @@ static int rtl8189ftv_probe(struct sdio_func *func,
 
 err_crypto_cleanup:
 	rtl8189ftv_crypto_cleanup(rtl);
-err_wq_cleanup:
-	destroy_workqueue(rtl->wq);
-	rtl->wq = NULL;
 err_tx_cleanup:
 	rtl8189ftv_tx_cleanup(rtl);
 err_rx_cleanup:
 	rtl8189ftv_rx_cleanup(rtl);
+	if (rtl->wq) {
+		destroy_workqueue(rtl->wq);
+		rtl->wq = NULL;
+	}
 err_power_off:
 	rtl8189ftv_wifi_unregister(rtl);
 	rtl8189ftv_power_off(rtl);

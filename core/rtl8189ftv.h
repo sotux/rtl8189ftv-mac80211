@@ -132,7 +132,6 @@ struct rtl8189ftv_dev {
 	u8 tx_oqt_free;
 	u8 h2c_next_mbox;
 	struct ieee80211_vif *vif;
-	bool associated;
 	bool ht_associated;
 	u16 macid_map;
 	u8 rate_id;

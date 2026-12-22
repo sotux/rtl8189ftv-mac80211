@@ -280,6 +280,7 @@ rtl8189ftv-mac80211/
    - 测试报告见 `docs/m8-test-report.md`；剩余 backlog：省电、LED/电源管理、更多客户端长稳。
 10. **M9 AP 吞吐修复（已完成）**
    - **HT40**：wiphy 声明 `IEEE80211_HT_CAP_SUP_WIDTH_20_40 | IEEE80211_HT_CAP_SGI_40`（不声明 CCK HT40）；PHY 的 40MHz 配置沿用 `rtl8189ftv_phy_config_channel()`；TX 按 `control.rates[0]` 的 `IEEE80211_TX_RC_40_MHZ_WIDTH` 置 `DATA_BW(dword5 bit5)`，20MHz HT 帧在 40MHz BSS 中置 `DATA_SC` 为主 20MHz 子信道；H2C `0x40` rate_id 用 40M 1SS=1 / 20M 1SS=3 并填 bandwidth 位。2.4GHz 强制 HT40 在拥挤信道会被邻近 AP 干扰，吞吐可能低于 HT20。
+   - 审阅补充：切回 20MHz 时恢复 `CCK0_SIDEBAND` / `DATA_SUBCHANNEL` / `RRSR_RSC`；rate_id、SGI 和 H2C bandwidth 按 station 自身 HT 能力（`SUP_WIDTH_20_40`）与当前宽度计算；HT 帧 RTS/CTS 同步设置 `RTS_SC`。
    - **速率控制**：使用 mac80211 `minstrel_ht`（不加 `HAS_RATE_CONTROL`），TX 描述符对单播数据置 `USE_DRIVER_RATE` 并按 `control.rates[0]` 填 `TX_RATE`/SGI/`RATE_ID[20:16]`；**禁止对单播数据设置 `DISABLE_FB`**（实测会导致 TX 页/OQT 回收周期性停顿，吞吐 <5 Mbps）。管理/组播/EAPOL/ARP 固定 1 Mbps + `USE_DRIVER_RATE`，但同样不要置 `DISABLE_FB`。
    - **SDIO TX**：`TX_BUF_SIZE=20480`，同 AC/同 MACID 最多 16 帧、15360 字节、8 字节对齐打包，首帧 `agg_num=k` 并重算 checksum；使用独立的 `WQ_HIGHPRI | WQ_MEM_RECLAIM` workqueue 处理 TX/RX/TX report；页/OQT 不足时在 worker 内 `usleep_range(50,100)` 轮询（不要用 `msecs_to_jiffies(2)`：HZ=100 时会变成 10 ms 停顿）。
    - **EDCA**：`conf_tx` 必须把 AIFSN 换算为 `aifsn * slot_time + SIFS` 写入 EDCA bits[7:0]，并保存 `edca_aifsn[]` 供短/长 slot 切换重算（2.4G HT 20/40MHz SIFS=16，legacy NOHT=10）。

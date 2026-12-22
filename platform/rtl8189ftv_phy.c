@@ -889,12 +889,22 @@ int rtl8189ftv_phy_config_channel(struct rtl8189ftv_dev *rtl, u8 channel,
 					      GENMASK(3, 0), subchannel);
 		if (ret)
 			return ret;
+	} else {
+		ret = rtl8189ftv_phy_update32(rtl, REG_CCK0_SYSTEM,
+					      CCK0_SIDEBAND, 0);
+		if (ret)
+			return ret;
 
-		ret = rtl8189ftv_phy_update32(rtl, REG_RESPONSE_RATE_SET,
-					      RSR_RSC_BANDWIDTH_40M, 0);
+		ret = rtl8189ftv_phy_update32(rtl, REG_DATA_SUBCHANNEL,
+					      GENMASK(3, 0), 0);
 		if (ret)
 			return ret;
 	}
+
+	ret = rtl8189ftv_phy_update32(rtl, REG_RESPONSE_RATE_SET,
+				      RSR_RSC_BANDWIDTH_40M, 0);
+	if (ret)
+		return ret;
 
 	val32 = channel;
 	val32 |= ht40 ? MODE_AG_BW_40MHZ_8723B : MODE_AG_BW_20MHZ_8723B;

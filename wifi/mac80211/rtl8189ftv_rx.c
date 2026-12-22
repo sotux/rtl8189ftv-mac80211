@@ -100,6 +100,36 @@ static void rtl8189ftv_rx_store_le32(void *data, u32 val)
 	p[3] = (val >> 24) & 0xff;
 }
 
+static int rtl8189ftv_rx_read_hisr(struct rtl8189ftv_dev *rtl, u32 *hisr)
+{
+	u8 raw[4];
+	int ret;
+
+	sdio_claim_host(rtl->func);
+	ret = rtl8189ftv_sdio_local_read_raw(rtl, RTL8189FTV_SDIO_REG_HISR,
+					     raw, sizeof(raw));
+	sdio_release_host(rtl->func);
+	if (ret)
+		return ret;
+
+	*hisr = rtl8189ftv_rx_le32(raw);
+	return 0;
+}
+
+static int rtl8189ftv_rx_clear_hisr(struct rtl8189ftv_dev *rtl, u32 bits)
+{
+	u8 raw[4];
+	int ret;
+
+	rtl8189ftv_rx_store_le32(raw, bits);
+	sdio_claim_host(rtl->func);
+	ret = rtl8189ftv_sdio_local_write_raw(rtl,
+					      RTL8189FTV_SDIO_REG_HISR,
+					      raw, sizeof(raw));
+	sdio_release_host(rtl->func);
+	return ret;
+}
+
 static bool rtl8189ftv_rx_cck_rssi(u8 cck_agc_rpt, s8 *rssi)
 {
 	u8 lna_idx = (cck_agc_rpt >> 5) & 0x7;
@@ -170,7 +200,7 @@ static int rtl8189ftv_rx_rate_to_status(struct rtl8189ftv_rx_desc *desc,
 		return -EINVAL;
 	}
 
-	status->bw = desc->bw ? RATE_INFO_BW_40 : RATE_INFO_BW_20;
+	status->bw = desc->bw == 1 ? RATE_INFO_BW_40 : RATE_INFO_BW_20;
 	return 0;
 }
 
@@ -266,7 +296,7 @@ static void rtl8189ftv_rx_process_buffer(struct rtl8189ftv_dev *rtl,
 
 	while (offset + RTL8189FTV_RX_DESC_SIZE <= total_len) {
 		const u8 *pkt = rtl->rx_buf + offset;
-		struct rtl8189ftv_rx_desc desc;
+		struct rtl8189ftv_rx_desc desc = {};
 		u32 pkt_offset;
 
 		rtl8189ftv_rx_parse_desc(pkt, &desc);
@@ -404,8 +434,11 @@ static void rtl8189ftv_rx_work(struct work_struct *work)
 		rtl8189ftv_rx_process_buffer(rtl, req_len);
 	}
 
-	if (i == 256)
+	if (i == 256) {
 		dev_warn_ratelimited(rtl->dev, "RX drain budget exhausted\n");
+		if (READ_ONCE(rtl->rx_enabled))
+			queue_work(rtl->wq, &rtl->rx_work);
+	}
 }
 
 static void rtl8189ftv_rx_irq(struct sdio_func *func)
@@ -449,23 +482,18 @@ static int rtl8189ftv_rx_hw_init(struct rtl8189ftv_dev *rtl)
 {
 	u8 val8;
 	u32 val32;
-	u8 raw[4];
 	int ret;
 
 	ret = rtl8189ftv_rx_set_himr(rtl, 0);
 	if (ret)
 		return ret;
 
-	ret = rtl8189ftv_sdio_local_read(rtl, RTL8189FTV_SDIO_REG_HISR,
-					 raw, sizeof(raw));
+	ret = rtl8189ftv_rx_read_hisr(rtl, &val32);
 	if (ret)
 		return ret;
-	val32 = rtl8189ftv_rx_le32(raw) & RTL8189FTV_SDIO_HISR_CLEAR_MASK;
+	val32 &= RTL8189FTV_SDIO_HISR_CLEAR_MASK;
 	if (val32) {
-		rtl8189ftv_rx_store_le32(raw, val32);
-		ret = rtl8189ftv_sdio_local_write(rtl,
-						   RTL8189FTV_SDIO_REG_HISR,
-						   raw, sizeof(raw));
+		ret = rtl8189ftv_rx_clear_hisr(rtl, val32);
 		if (ret)
 			return ret;
 	}
@@ -547,7 +575,7 @@ int rtl8189ftv_rx_init(struct rtl8189ftv_dev *rtl)
 
 	INIT_WORK(&rtl->rx_work, rtl8189ftv_rx_work);
 	rtl->rx_fifo_seq = 0;
-	rtl->rx_enabled = false;
+	WRITE_ONCE(rtl->rx_enabled, false);
 	rtl->irq_claimed = false;
 
 	ret = rtl8189ftv_rx_hw_init(rtl);
@@ -571,7 +599,7 @@ err_free:
 
 void rtl8189ftv_rx_cleanup(struct rtl8189ftv_dev *rtl)
 {
-	rtl->rx_enabled = false;
+	WRITE_ONCE(rtl->rx_enabled, false);
 	rtl8189ftv_rx_set_himr(rtl, 0);
 
 	if (rtl->irq_claimed) {
@@ -587,25 +615,15 @@ void rtl8189ftv_rx_cleanup(struct rtl8189ftv_dev *rtl)
 
 void rtl8189ftv_rx_start(struct rtl8189ftv_dev *rtl)
 {
-	u8 raw[4];
+	u32 hisr;
 	int ret;
 
-	rtl->rx_enabled = true;
+	WRITE_ONCE(rtl->rx_enabled, true);
 
-	ret = rtl8189ftv_sdio_local_read(rtl, RTL8189FTV_SDIO_REG_HISR,
-					 raw, sizeof(raw));
-	if (!ret) {
-		u32 hisr = rtl8189ftv_rx_le32(raw);
-
-		if (hisr & RTL8189FTV_SDIO_HISR_CLEAR_MASK) {
-			rtl8189ftv_rx_store_le32(raw,
-						 hisr &
-						 RTL8189FTV_SDIO_HISR_CLEAR_MASK);
-			rtl8189ftv_sdio_local_write(rtl,
-						    RTL8189FTV_SDIO_REG_HISR,
-						    raw, sizeof(raw));
-		}
-	}
+	ret = rtl8189ftv_rx_read_hisr(rtl, &hisr);
+	if (!ret && (hisr & RTL8189FTV_SDIO_HISR_CLEAR_MASK))
+		rtl8189ftv_rx_clear_hisr(rtl,
+					 hisr & RTL8189FTV_SDIO_HISR_CLEAR_MASK);
 
 	ret = rtl8189ftv_rx_set_himr(rtl, RTL8189FTV_SDIO_HIMR_RX_REQUEST);
 	if (ret)
@@ -622,12 +640,9 @@ void rtl8189ftv_rx_start(struct rtl8189ftv_dev *rtl)
 		if (!ret)
 			dev_info(rtl->dev, "rx start: HIMR=0x%08x\n",
 				 rtl8189ftv_rx_le32(raw4));
-		ret = rtl8189ftv_sdio_local_read(rtl,
-						 RTL8189FTV_SDIO_REG_HISR,
-						 raw4, sizeof(raw4));
+		ret = rtl8189ftv_rx_read_hisr(rtl, &hisr);
 		if (!ret)
-			dev_info(rtl->dev, "rx start: HISR=0x%08x\n",
-				 rtl8189ftv_rx_le32(raw4));
+			dev_info(rtl->dev, "rx start: HISR=0x%08x\n", hisr);
 		if (!rtl8189ftv_rx_read_request_len(rtl, &req_len))
 			dev_info(rtl->dev, "rx start: RX0_REQ_LEN=%u\n", req_len);
 	}
@@ -635,11 +650,11 @@ void rtl8189ftv_rx_start(struct rtl8189ftv_dev *rtl)
 
 void rtl8189ftv_rx_stop(struct rtl8189ftv_dev *rtl)
 {
-	u8 raw4[4];
+	u32 hisr;
 	u16 req_len = 0;
 	int ret;
 
-	rtl->rx_enabled = false;
+	WRITE_ONCE(rtl->rx_enabled, false);
 	rtl8189ftv_rx_set_himr(rtl, 0);
 	cancel_work_sync(&rtl->rx_work);
 	dev_info(rtl->dev,
@@ -649,12 +664,9 @@ void rtl8189ftv_rx_stop(struct rtl8189ftv_dev *rtl)
 		 rtl->rx_invalid, rtl->rx_bad_len, rtl->rx_bad_rate);
 
 	if (rtl8189ftv_debug & RTL8189FTV_DEBUG_IRQ) {
-		ret = rtl8189ftv_sdio_local_read(rtl,
-						 RTL8189FTV_SDIO_REG_HISR,
-						 raw4, sizeof(raw4));
+		ret = rtl8189ftv_rx_read_hisr(rtl, &hisr);
 		if (!ret)
-			dev_info(rtl->dev, "rx stop: HISR=0x%08x\n",
-				 rtl8189ftv_rx_le32(raw4));
+			dev_info(rtl->dev, "rx stop: HISR=0x%08x\n", hisr);
 		if (!rtl8189ftv_rx_read_request_len(rtl, &req_len))
 			dev_info(rtl->dev, "rx stop: RX0_REQ_LEN=%u\n", req_len);
 	}
