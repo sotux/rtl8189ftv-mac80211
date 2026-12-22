@@ -152,3 +152,32 @@ rtl8189ftv mmc1:0001:1: mac80211 registered: MAC 12:01:36:7c:3a:04
 ```
 
 AP 接口 `phy44-ap0` 的 MAC 为 `12:01:36:7c:3a:04`，与 SID 计算结果一致，重新加载模块后保持稳定。
+
+## 10. `sae-compat` AP 启用后自动禁用修复
+
+现象：OpenWrt 25.12.7 中把 AP 加密设为 `sae-compat`（WPA2/WPA3 过渡）、信道 `auto`、`HT40`，点击启用后 ACS 完成、接口短暂 up，随后 hostapd 报错并变为 `AP-DISABLED`，LuCI 显示“已禁用”。
+
+日志关键行：
+
+```text
+hostapd: phy0-ap0: nl80211: kernel reports: key setting validation failed
+hostapd: phy0-ap0: Interface initialization failed
+hostapd: phy0-ap0: interface state ACS->DISABLED
+hostapd: phy0-ap0: AP-DISABLED
+```
+
+根因：
+
+- `sae-compat` 生成的 hostapd 配置包含 `sae_require_mfp=1`、`rsn_override_mfp=2`、`group_mgmt_cipher=AES-128-CMAC`；hostapd 启动时需安装 BIP（AES-CMAC）组管理密钥（keyidx 4/5）。
+- 驱动 `wiphy->cipher_suites` 原先只 advertise WEP40/WEP104/TKIP/CCMP；`cfg80211_validate_key_settings()` 找不到 `WLAN_CIPHER_SUITE_AES_CMAC`，直接返回 `key setting validation failed`，hostapd 初始化失败并禁用接口。这不是 Wi-Fi 射频或 MAC 问题，而是缺少 802.11w/BIP 加密套件声明。
+
+修复：
+
+- `wifi/mac80211/rtl8189ftv_ops.c` 的 `rtl8189ftv_cipher_suites[]` 增加 `WLAN_CIPHER_SUITE_AES_CMAC`。
+- AES-CMAC/BIP 密钥不写入硬件 CAM：`rtl8189ftv_crypto_set_key()` 对 BIP key（keyidx 4/5 或 default 分支）返回 `-EOPNOTSUPP`，mac80211 将其作为软件密钥在协议栈中做 BIP 加解密；WEP/TKIP/CCMP 数据密钥仍走硬件 CAM。
+
+验证（板端保持用户配置 `sae-compat`、`channel auto`、`HT40`）：
+
+- 加载修复模块后 hostapd 完成 ACS 并输出 `interface state ACS->ENABLED`、`AP-ENABLED`；`iw dev` 显示 AP `phy1-ap0`、MAC `12:01:36:7c:3a:04`、channel 9、width 40MHz。
+- 主机 `wlp0s20f3` 以 WPA2 关联成功（`AP-STA-CONNECTED`、`EAPOL-4WAY-HS-COMPLETED`），`ping -I wlp0s20f3 192.168.1.1` 3/3 通过；等待超过 30 s 后 `ubus call network.wireless status` 仍为 `up=true, disabled=false`。
+- 备注：日志中 `ACS: Unable to collect survey data` 是因为驱动未实现 `.get_survey`，hostapd 会回退扫描选信道；另有周期性 `beacon valid timeout` 警告（不影响 AP 启用/客户端关联，可后续单独优化 beacon valid 轮询超时）。

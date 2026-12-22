@@ -278,6 +278,7 @@ static const u32 rtl8189ftv_cipher_suites[] = {
 	WLAN_CIPHER_SUITE_WEP104,
 	WLAN_CIPHER_SUITE_TKIP,
 	WLAN_CIPHER_SUITE_CCMP,
+	WLAN_CIPHER_SUITE_AES_CMAC,
 };
 
 const struct ieee80211_ops rtl8189ftv_ops = {

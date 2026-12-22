@@ -356,7 +356,7 @@
 
 **实现内容**
 
-- 接口与回调：`wiphy->interface_modes` 增加 `BIT(NL80211_IFTYPE_AP)`，`max_ap_assoc_sta=15`；实现 `.start_ap` / `.stop_ap` / `.set_tim` / `.set_key`，`cipher_suites` 仅 advertise WEP40/WEP104/TKIP/CCMP。
+- 接口与回调：`wiphy->interface_modes` 增加 `BIT(NL80211_IFTYPE_AP)`，`max_ap_assoc_sta=15`；实现 `.start_ap` / `.stop_ap` / `.set_tim` / `.set_key`，`cipher_suites` 最初 advertise WEP40/WEP104/TKIP/CCMP，后续补充 AES-CMAC（BIP 由 mac80211 软件处理）以支持 `sae-compat`/802.11w。
 - AP Beacon：`MSR` linktype=AP(3)，本机 MAC/BSSID；初始化 `BCN_CTRL(0x550)`、`ATIMWND(0x55a)=0x0c`、`TSFTR_SYN_OFFSET(0x518)=0x7fff`、`DUAL_TSF_RST(0x553)=BIT(0)`、`CCK_CHECK(0x454)` 清 bit5；`start_ap` 写 `BCN_INTERVAL(0x554)`；Beacon work 通过 `ieee80211_beacon_get()` 获取模板，清 `TDECTRL(0x208)+2` BCN_VALID 与 `DWBCN1_CTRL(0x228)+2` SW_BCN_SEL，以 `queue_sel=0x10`（BEACON→HIQ）发送并轮询 BCN_VALID；Beacon 帧在待发队列中优先插到队首，避免数据流量下 beacon 更新超时；`BSS_CHANGED_BEACON_ENABLED`/`BSS_CHANGED_BEACON`/`.set_tim` 触发更新。
 - AP 客户端管理与 RX 过滤：`sta_add` 分配 MACID（1–15，0 保留给组播/广播），H2C `0x40` 设置每 MACID 速率掩码，H2C `0x01` 上报媒体状态（AP 启动 role 0/macid 0，客户端 role STA=1）；`sta_remove` 上报断开并释放 MACID。AP 模式下清除 `RCR_CHECK_BSSID_MATCH|CHECK_BSSID_BEACON` 并允许 `ACCEPT_PM`/PS-Poll。
 - 硬件加密：新增 `wifi/mac80211/rtl8189ftv_crypto.c/.h`，16 项 CAM（bitmap+mutex）与 `CAM_CMD(0x670)` / `CAM_WRITE(0x674)` / `SECURITY_CFG(0x680)` 操作；`set_key` 支持 CCMP/WEP40/WEP104/TKIP（按 8 dword j=7..0 写入并轮询 bit31，组密钥设置 BIT6，AP 组密钥 MAC 使用本机 MAC）；`CR` bit9 使能安全引擎；TX descriptor 填写 `SEC_TYPE[23:22]`，AP 组播/广播带组密钥时置 `EN_DESC_ID[21]` 且 MACID 指向 `hw_key_idx`；RX status `security && !swdec` 上报 `RX_FLAG_DECRYPTED`。钥匙 flags：`GENERATE_IV`，CCMP 加 `SW_MGMT_TX`，TKIP 加 `GENERATE_MMIC`。
