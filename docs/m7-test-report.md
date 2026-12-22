@@ -65,8 +65,8 @@
 
 | 方向 | 状态 / 结论 |
 | --- | --- |
-| AMPDU/AMSDU | 未实现；`ampdu_action` 返回 `-EOPNOTSUPP`，单帧发送是吞吐主要瓶颈，后续优先实现 TX/RX 聚合与 Block ACK |
-| 硬件 TX report | 未实现；当前 TX 完成乐观上报 ACK，速率控制拿不到真实重传/失败反馈 |
+| AMPDU/AMSDU | **已实现（M8）**：启用 mac80211 AMPDU/AMSDU，完成 TX 聚合描述符、按 station/TID 的 BA 会话、RX BAR 过滤与非线性 skb A-MSDU 发送；STA/AP 实测 BA 会话 active、吞吐提升，详见 [m8-test-report.md](./m8-test-report.md) |
+| 硬件 TX report | **已实现（M8）**：初始化 TX report 寄存器并解析 C2H `CCX_TX_RPT`，对未聚合的 `REQ_TX_STATUS` 单播帧按报告 ID 延迟完成并回传真实 ACK/失败；聚合帧以 `TX_STAT_AMPDU` 完成；实测管理/状态帧报告全部匹配、无超时，详见 [m8-test-report.md](./m8-test-report.md) |
 | 省电模式 | 未启用；mac80211 AP 通过 `.set_tim` 更新 TIM，但客户端主机开启 Wi-Fi 省电时广播/ARP 首个包可能延迟数十至数百毫秒；后续评估完整 PS 缓冲与 NULL 帧处理 |
 | 多客户端 | 已验证 2 客户端关联、并发流量、GTK rekey 与 60 秒长稳；驱动 MACID/CAM 支持最多 15 个客户端；更多客户端与长稳留待后续按需压测 |
 | LED / 电源管理 | 未实现；板级无独立 WiFi reset/power GPIO，后续可评估 LED 触发与 suspend/resume |

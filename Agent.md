@@ -14,7 +14,7 @@
 
 **只允许修改本仓库。** 除非用户明确要求，不要修改 `rtl8189ES_linux` 或 `openwrt` 中的任何文件。
 
-当前状态：M0、M1、M2、M3、M4、M5、M6、M7 已完成。仓库已包含 Out-of-Tree 构建骨架、SDIO 寄存器读写、上电/下电序列、固件下载、eFuse 解析、MAC/BB/RF 初始化、LLT/队列初始化、`mac80211` 注册、RX 路径、TX 路径、STA 模式、AP 模式、硬件 CAM 加密以及 M7 稳定性/性能清理验证；实板已验证 STA/AP WPA2、DHCP、硬件加解密、GTK rekey、双客户端并发、60 秒长稳、20 次加载/卸载与 15 次连续扫描，无 WARN/oops，编译无 warning，`checkpatch.pl` 通过。详细测试记录见 `docs/m7-test-report.md`；后续工作为 AMPDU/AMSDU、硬件 TX report、省电与更多客户端长稳等优化项。
+当前状态：M0–M7 以及 M8（AMPDU/AMSDU 与硬件 TX report）已完成。仓库已包含 Out-of-Tree 构建骨架、SDIO 寄存器读写、上电/下电序列、固件下载、eFuse 解析、MAC/BB/RF 初始化、LLT/队列初始化、`mac80211` 注册、RX 路径、TX 路径、STA/AP 模式、硬件 CAM 加密、M7 稳定性/性能清理验证，以及 AMPDU/AMSDU 聚合和硬件 TX report 支持。实板已验证 STA/AP WPA2、DHCP、硬件加解密、GTK rekey、双客户端并发、60 秒长稳、20 次加载/卸载、15 次连续扫描、BA 会话、A-MSDU 与 C2H TX report 匹配，无 WARN/oops，编译无 warning，`checkpatch.pl` 通过。测试记录见 `docs/m7-test-report.md` 与 `docs/m8-test-report.md`；后续工作为省电、LED/电源管理及更多客户端长稳等优化项。
 
 ---
 
@@ -63,8 +63,8 @@
   - 页/OQT 流控：本地 `SDIO_REG_FREE_TXPG=0x20` 读 8 字节，偶数字节依次 HI/MID/LO/PUB；`AC_OQT_FREEPG=0x2a` 为 AC OQT 空闲计数；每帧所需页数 `DIV_ROUND_UP(skb->len,128)`。页不足时必须在 workqueue 中轮询/延迟重试，不能阻塞 `.tx` 原子上下文；本地寄存器 4 字节对齐访问可用 CMD53 加速。
   - STA 管理寄存器：`REG_MACID=0x610`（本机 MAC）、`REG_BSSID=0x618`、`REG_MSR=0x102`（linktype）、`REG_RESPONSE_RATE_SET=0x440`、`REG_INIRTS_RATE_SEL=0x480`、`REG_BCN_PSR_RPT=0x6a8`。
   - H2C：`REG_HMTFR=0x1cc`、`HMBOX_0=0x1d0`、`HMBOX_EXT0=0x1f0`，4 个 mailbox；媒体状态命令 `0x01`（厂商 MLME STA 使用 `BIT(0)|(H2C_MSR_ROLE_AP=2 << 4)`）、MACID 配置命令 `0x40`（`ramask` 来自 `supp_rates` 与 HT MCS `rx_mask`）。
-  - WPA2 首期走 mac80211 软件加密（无 `.set_key`，descriptor `SEC_TYPE=0`）；必须提供 `.ampdu_action` 桩返回 `-EOPNOTSUPP`，否则 mac80211 会因缺少回调在 `ieee80211_start_tx_ba_session()` 中 WARN。
-  - 当前 TX 完成为乐观 ACK 上报，未启用硬件 TX report，也不支持 AMPDU/AMSDU；吞吐与重传统计不代表真实空口情况。
+  - WPA2 首期走 mac80211 软件加密（M6 已改为 16 项 CAM 硬件加密）；M8 已实现 `.ampdu_action`，不再使用返回 `-EOPNOTSUPP` 的占位桩。
+  - M8 起支持 AMPDU/AMSDU 与硬件 TX report；聚合数据帧仍以 `TX_STAT_AMPDU` 乐观完成，未聚合的 `REQ_TX_STATUS` 帧按 C2H 报告完成，详见 M8 要点。
 - AP / Beacon 要点（M6 已验证）：
   - 接口模式：`wiphy->interface_modes` 增加 `BIT(NL80211_IFTYPE_AP)`，`max_ap_assoc_sta=15`（MACID 1–15 给客户端，0 保留组播/广播；`MSR` linktype AP=3、STA=2）。
   - AP 初始化寄存器（`rtl8189ftv_tx_set_interface()` / `rtl8189ftv_tx_init_ap_regs()`）：`BCN_CTRL(0x550)=DIS_TSF_UPDATE|MBSSID`、`ATIMWND(0x55a)=0x0c`、`TSFTR_SYN_OFFSET(0x518)=0x7fff`、`DUAL_TSF_RST(0x553)=BIT(0)`，再写 `BCN_CTRL=DIS_TSF_UPDATE|ENABLE|MBSSID|TX_RPT`，并清 `CCK_CHECK(0x454)` 的 `BIT(5)`（BCN port 0）。`start_ap` 写 `BCN_INTERVAL(0x554)`、BSSID/本机 MAC、上报媒体状态；`stop_ap` 停止 Beacon 并上报断开。
@@ -78,6 +78,13 @@
   - 高频突发下可能出现少量 `RX error/overflow HISR=0x40000021`（RX FIFO 溢出）及 `rx drop misc` 增长，不导致卡死；后续通过 RX 聚合/调度优化。外置 USB `mt7601u` 客户端在共享信道下 TCP 重传明显偏高。
   - 已启用 `IEEE80211_HW_SIGNAL_DBM`（`ieee80211_hw_set(hw, SIGNAL_DBM)`）；AP/STA station dump 可显示 dBm 信号。
   - 快速 STA 重连（约 3 秒间隔）在 10 次中出现 1 次对端认证/关联响应超时，立即重试及 4 秒间隔 5 次循环均成功，驱动侧无异常；稳定性测试建议间隔 ≥4 秒。
+- AMPDU/AMSDU 与硬件 TX report 要点（M8 已验证）：
+  - 能力/寄存器：`IEEE80211_HW_AMPDU_AGGREGATION | TX_AMSDU | SUPPORTS_AMSDU_IN_AMPDU | SUPPORT_FAST_XMIT`；HT cap 16K + `MAX_AMSDU`；`AMPDU_MAX_LENGTH(0x458)` 按对端 factor 取 `0x1fff/0x3fff/0x7fff`，`AMPDU_MIN_SPACE(0x45c)` 取 density；初始化 `AMPDU_BURST_MODE(0x4bc)=0x5f`；`RXFLTMAP1` 置 `BIT(8)` 允许 RX BAR。
+  - TX 聚合：`ampdu_action` TX_START 返回 `IMMEDIATE`；TX_OPERATIONAL 置 station/TID 位图（每 station `drv_priv` 独立）；QoS 单播且 `TX_CTL_AMPDU` + operational 时 descriptor dword2 置 `AGG_ENABLE(12)`、`AMPDU_DENSITY(22:20)`，dword3 置 `MAX_AGG_NUM(21:17)=0x1f`，否则置 `AGG_BREAK(16)`；TX 完成时对 AMPDU 帧置 `TX_STAT_AMPDU`，`ampdu_len=1`、`ampdu_ack_len=ack`，使 minstrel 能更新。
+  - A-MSDU：mac80211 fast-xmit 生成 `frag_list` 非线性 skb，发送缓冲必须 >=8192 字节，使用 `skb_copy_bits()` 复制，不能只 `memcpy(skb->data, skb->len)`；`TX_BUF_SIZE=8192` 可容纳 7935 字节 A-MSDU + 40 字节 descriptor。
+  - 硬件 TX report：按 `rtl8xxxu` 初始化 `REG_TX_RPT_CTRL(0x4ec).BIT(1)`、`+1=0x02`、`REG_TX_RPT_TIME(0x4f0)=0xcdf0`。C2H 报文 `rpt_sel=1` 首字节 `0x03`（`C2H_CCX_TX_RPT`）；payload byte0 bit6=life time over、bit7=retry over，payload byte6/7 回显 `SW_DEFINE` 的 12 位报告 ID。
+  - 仅对未聚合（`AGG_BREAK`）且带 `IEEE80211_TX_CTL_REQ_TX_STATUS` 的单播帧（管理帧/ADDBA/EAPOL）设置 descriptor `SPE_RPT(19)` + `SW_DEFINE`，延迟完成 skb；32 个 slot + 200 ms 超时 work（乐观 ACK 兜底并计数），停止/卸载时安全 flush。聚合数据帧不延迟完成，因为高吞吐时硬件按 A-MPDU 批次只上报部分报告，无法逐帧关联。实测管理/状态帧 `frames==events`、`timeouts==0`。
+  - 曾踩坑：启用 `REG_TX_RPT_CTRL` 定时器对逐帧报告生成是必要的（关闭时报告数量显著减少）；debug 打印会大幅改变时序，测报告匹配/吞吐应使用 `debug=0`，只在停止前打开 `debug=8` 看 `tx report: frames/events/fail/timeouts/unmatched` 汇总。
 - CAM / 硬件加密要点（M6 已验证）：
   - 寄存器：`CAM_CMD=0x670`（bit31 轮询、bit16 写、低位移 `idx<<3`）、`CAM_WRITE=0x674`、`SECURITY_CFG=0x680`；16 个 CAM 项（bitmap+mutex 管理）。每项 8 个 dword，`j=7..0` 写入：j=0 为 `ctrl|mac[0..1]`，j=1 为 `mac[2..5]`，j=2..5 为 16 字节密钥，j=6/7 写 0；每写一次 `CAM_WRITE` 后向 `CAM_CMD` 写 `POLLING|WRITE|(idx<<3)+j` 并等待 bit31 清零。
   - CAM ctrl：`BIT(15)` valid、`BIT(6)` group（非 pairwise）、bits5:2 为 cipher 低 4 位（WEP40=1、TKIP=2、CCMP=4、WEP104=5）、bits1:0 为 `keyidx`。MAC 地址：pairwise 用 `sta->addr`；AP 组密钥用 `vif->addr`；STA 组密钥用 BSSID/AP 地址。`set_key` 同时置 `CR(0x100)` bit9 并写 `SECURITY_CFG=0xcf`；key flags 设置 `GENERATE_IV`，CCMP 加 `SW_MGMT_TX`，TKIP 加 `GENERATE_MMIC`；`wiphy->cipher_suites` 仅 advertise WEP40/WEP104/TKIP/CCMP。
@@ -170,7 +177,7 @@ SDIO 初始化参考 `os_dep/linux/sdio_intf.c`：`sdio_enable_func()`、`sdio_s
   - 后续 DWORD 含 `PAID`、聚合、重传、RTS/CTS/NAV 等，首期可保持安全默认值。
 - RX status descriptor：**24 字节**，位域见同一头文件中的 `GET_RX_STATUS_DESC_*_8188F`：`PKT_LEN[13:0]`、`DRVINFO_SIZE[19:16]`、`SECURITY[22:20]`、`QOS`、`RX_RATE[6:0]`、`BW[5:4]`、`CRC32`/`ICV`、`RXID_MATCH` 等。
 - RX 缓冲读取参考 `sdio_ops.c:sd_recv_rxfifo()` / `sd_recv()` / `sd_int_hdl()`；注意读取长度 4 字节对齐（`RND4`）以及 `RX_DMA_SIZE_8188F = 0x4000`。
-- 同时注意固件上报的 C2H 事件（如 LPS、TX report），不要把 C2H 当普通 802.11 帧上交。
+- 同时注意固件上报的 C2H 事件（如 LPS、TX report），不要把 C2H 当普通 802.11 帧上交；M8 已在 `rtl8189ftv_rx.c` 中将 `rpt_sel=1` 的 C2H 报文交给 `rtl8189ftv_tx_report_c2h()` 解析 `CCX_TX_RPT(0x03)`。
 
 ### 4.5 mac80211 接口建议
 
@@ -184,7 +191,7 @@ SDIO 初始化参考 `os_dep/linux/sdio_intf.c`：`sdio_enable_func()`、`sdio_s
 - `sta_add` / `sta_remove` / `sta_state`：STA/AP 模式 MACID 管理；M6 已实现 AP 客户端 MACID/速率掩码/媒体状态 H2C。
 - `set_key` / `set_default_key`：CAM 密钥配置；M6 已实现 16 项 CAM 的 CCMP/WEP/TKIP 硬件加密与 AP 组密钥，不再走纯软件加密。
 - `configure_filter`：RX 过滤（管理帧、控制帧、多播等）；AP 模式清除 BSSID 检查并允许 PS-Poll。
-- `ampdu_action`：首期可不启用聚合，用 `IEEE80211_HW_SUPPORTS_HT_CCK_RATES` / `max_ht_ampdu` 能力限制，或按需实现。
+- `ampdu_action`：M8 已实现；TX_START 配置对端 AMPDU factor/density 并返回 `IEEE80211_AMPDU_TX_START_IMMEDIATE`，TX_OPERATIONAL 记录每 station/TID 位图，TX_STOP_CONT 调用 `ieee80211_stop_tx_ba_cb_irqsafe()`。
 - `sw_scan_start` / `sw_scan_complete`（或 `hw_scan`，优先选择简单可靠的 sw scan）。
 - 能力标志：首期建议 `IEEE80211_HW_SIGNAL_DBM`、`IEEE80211_HW_SUPPORTS_PS` 暂不启用省电，按验证结果逐步开启。
 
@@ -256,7 +263,7 @@ rtl8189ftv-mac80211/
    - `iw phy` 能看到正确的频段/信道能力；monitor 接口信道切换读回正确。
 5. **M4 RX 路径（已完成）**
    - 中断 -> 线程/工作队列 -> 读取 RX FIFO -> 解析 RX status -> `ieee80211_rx_irqsafe()`。
-   - 已实现 RX 过滤、C2H 分流与 `sw_scan_start` / `sw_scan_complete`；`iw dev wlan0 scan` 可发现 20+ 个 BSS。
+   - 已实现 RX 过滤、C2H 分流（M8 起解析 C2H TX report）与 `sw_scan_start` / `sw_scan_complete`；`iw dev wlan0 scan` 可发现 20+ 个 BSS。
 6. **M5 TX 路径与 STA 模式（已完成）**
    - 实现 TX descriptor 填充、队列选择、页/OQT 流控、H2C 与 STA 管理；软件加密。
    - 实板扫描、WPA2 关联、DHCP、ping、iperf3 双向验证通过；接口 up 时 `rmmod` 无 WARN/oops。
@@ -266,7 +273,12 @@ rtl8189ftv-mac80211/
 8. **M7 稳定性、性能与清理（已完成）**
    - 20 次加载/卸载、15 次连续扫描、STA/AP 60 秒压测、AP 双客户端并发与 GTK rekey、最终构建 smoke 均通过；无 WARN/oops/泄漏趋势。
    - 代码清理：启用 `SIGNAL_DBM`、修正接口初始化失败路径、Beacon 寄存器常量语义化；`make clean && make` 无 warning，`checkpatch.pl` 通过。
-   - 测试报告见 `docs/m7-test-report.md`；后续优化 backlog：AMPDU/AMSDU、硬件 TX report、省电、多客户端长稳、LED/电源管理。
+   - 测试报告见 `docs/m7-test-report.md`；M8 接着完成了 AMPDU/AMSDU 与硬件 TX report（见下一条）。
+9. **M8 AMPDU/AMSDU 与硬件 TX report（已完成）**
+   - 启用 `IEEE80211_HW_AMPDU_AGGREGATION` / `TX_AMSDU` / `SUPPORTS_AMSDU_IN_AMPDU` / `SUPPORT_FAST_XMIT`，HT 能力为 16K + `MAX_AMSDU`；TX 描述符按 station/TID BA 会话置 `AGG_ENABLE/AGG_BREAK`、`AMPDU_DENSITY`、`MAX_AGG_NUM`；`RXFLTMAP1` 增加 BAR（BIT8）。
+   - A-MSDU 使用 8192 字节 TX 缓冲和非线性 `skb_copy_bits()`；TX report 解析 C2H `CCX_TX_RPT(0x03)`，对未聚合 `REQ_TX_STATUS` 单播帧延迟完成并按 payload 的 12 位 ID + 失败标志回传真实 ACK；聚合数据帧标记 `TX_STAT_AMPDU`。
+   - STA/AP WPA2-CCMP 实测 BA 会话 active、A-MSDU 3032 字节帧、吞吐提升，报告帧全部匹配且 0 超时；5 次加载/卸载、扫描与 AP 运行中 rmmod 无 WARN/oops；`checkpatch` 0 errors/0 warnings/0 checks。
+   - 测试报告见 `docs/m8-test-report.md`；剩余 backlog：省电、LED/电源管理、更多客户端长稳。
 
 ---
 
@@ -366,6 +378,7 @@ iw dev wlan0 scan | head -50
 - **M3**：`iw phy` 展示 2.4 GHz 信道与 HT 能力；本板 eFuse 无 MAC 时打印警告并回退随机地址；可添加 monitor 接口切换 1/11/6 并检查 `RF_MODE_AG` 读回值。
 - **M4**：`iw dev wlan0 scan` 能列出周边 AP；可加载 `debug=3` 观察 RX/IRQ 日志。
 - **M5**：`wpa_supplicant` 关联成功，`udhcpc` 获取 IP，`ping` 网关，`iperf3` 双向打流；可加载 `debug=7`（bit2）观察 TX 描述符/队列/关联日志。
+- **M8**：STA/AP 连接后确认 `agg_status` 中 TID 0 的 RX/TX BA 会话 active；`debug=12`（bit2+bit3）可观察 TX 聚合描述符与 C2H TX report；`debug=8` 在 `rmmod` 时输出 `frames/events/fail/timeouts/unmatched` 统计；A-MSDU 可在 TX 调试日志中观察大于 1518 字节的聚合帧。
 - **M6**：`hostapd` 启动（开放/WPA2-CCMP），`iw dev` 显示 `type AP`；客户端（如主机内置 `wlp0s20f3`，勿动外置 USB 网卡连接）扫描、关联、DHCP、ping、iperf3；验证双向 ARP/组密钥与 `wpa_group_rekey=15` 多轮重密钥；客户端重连后仍 `authorized`；AP 运行中 `rmmod` 无 WARN/oops。测试主机建议关闭 Wi-Fi 省电（`iw dev wlp0s20f3 set power_save off`），测试结束恢复 NetworkManager 配置与主机连接。
 - **M7**：执行 `docs/m7-test-report.md` 中的项目：`make clean && make` 检查无 warning，`checkpatch.pl` 检查差异；至少 10 次 `insmod/rmmod` 并比较 `/proc/meminfo` 与 `/sys/kernel/slab/*/objects_partial`；连续扫描；STA/AP 60 秒 `iperf3`；双客户端 AP 并发与 GTK rekey；AP 运行中 `rmmod` 无 WARN/oops。测试完成后恢复板端 `/etc/config/wireless`、firewall 和主机至少一块 WiFi 到 `CHULAI`/`CHULAI-2.4G` 的联网连接。
 
@@ -401,9 +414,9 @@ insmod /tmp/rtl8189ftv.ko
 16. **AP Beacon 更新顺序**：Beacon 必须优先于普通数据帧（当前队列头部插入 `tx_pending`），否则数据繁忙时 `BCN_VALID` 轮询超时；Beacon work 只在 `BSS_CHANGED_BEACON_ENABLED`/`BSS_CHANGED_BEACON`/`.set_tim` 时调度，硬件按 `BCN_INTERVAL` 自动重复最新 Beacon，不要按每个 TBTT 轮询软件重发。
 17. **CAM/组密钥**：AP 组密钥 CAM 项的 MAC 必须使用 AP 本机 MAC（vendor 行为），STA 组密钥用 BSSID；AP 广播/组播 TX descriptor 需置 `EN_DESC_ID` 且 `MACID` 指向组密钥 CAM 索引，否则客户端无法解密广播。CAM 写序列为 8 个 dword（j=7..0），每步轮询 `CAM_CMD` bit31；`set_key` 失败/不支持 cipher 返回 `-EOPNOTSUPP` 时 mac80211 才可回退软件加密。
 18. **AP 测试环境**：只使用主机内置无线 `wlp0s20f3`（或等效备用网卡），不要改动外置 USB 网卡（`wlxa047d762edf1`）的现有连接以免主机断网；测试后删除临时 NetworkManager profile 并恢复主机连接；`fw4` 默认拒绝独立 `wlan0` 输入，临时测试需放行并在结束后 reload firewall。
-19. **省电与广播延迟**：客户端主机开着 Wi-Fi 省电时，AP 的广播/ARP 首个包可能延迟几十到几百毫秒（DTIM 唤醒），不要误判为组密钥失败；测试时关闭客户端省电并在报告中注明。AP 多客户端已在 M7 验证 2 客户端，AMPDU/AMSDU 留待后续优化。
+19. **省电与广播延迟**：客户端主机开着 Wi-Fi 省电时，AP 的广播/ARP 首个包可能延迟几十到几百毫秒（DTIM 唤醒），不要误判为组密钥失败；测试时关闭客户端省电并在报告中注明。AP 多客户端已在 M7 验证 2 客户端，AMPDU/AMSDU 已在 M8 实现并验证。
 20. **双网卡测试与主机联网恢复**：双客户端测试会临时占用外置 USB 网卡导致主机断网（有线 SSH 仍可用）；测试前记录 CHULAI/CHULAI-2.4G profile 的 UUID 与 `autoconnect` 状态，临时关闭其自动连接，测试后删除临时 profile、恢复 `autoconnect` 并重新激活既有 CHULAI 或 CHULAI-2.4G profile，确认主机默认路由与联网恢复。不要把无线密码写进仓库。
-21. **RX FIFO 溢出与重传**：高 MCS 突发下 SDIO RX FIFO 可能溢出，dmesg 出现 `RX error/overflow HISR=0x40000021`，station `rx drop misc` 增长；不要把它当作加密失败。当前无 AMPDU/AMSDU 且无硬件 TX report，共享信道下吞吐有限；评估性能时记录信道占用、客户端网卡型号（外置 mt7601u 重传偏高）与双客户端并发状态。
+21. **RX FIFO 溢出与重传**：高 MCS 突发下 SDIO RX FIFO 可能溢出，dmesg 出现 `RX error/overflow HISR=0x4...0021`，station `rx drop misc` 增长；不要把它当作加密失败。M8 已启用 AMPDU/AMSDU 与硬件 TX report，但共享信道下吞吐仍受环境与客户端网卡影响；评估性能时记录信道占用、客户端网卡型号（外置 mt7601u 重传偏高）与双客户端并发状态。
 22. **快速重连时序**：重启 `wpa_supplicant` 快速重连时若等待过短，可能遇到对端认证/关联响应超时（重试即可成功）；稳定性测试使用 ≥4 秒间隔并确认 wpa_supplicant 进程与前一次 scan/连接已退出，避免把测试时序问题误判为驱动挂死。
 
 ---

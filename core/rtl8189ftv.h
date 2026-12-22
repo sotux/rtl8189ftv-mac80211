@@ -8,6 +8,7 @@
 #include <linux/if_ether.h>
 #include <linux/mmc/sdio_func.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include <linux/skbuff.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
@@ -74,12 +75,22 @@ struct ieee80211_vif;
 #define RTL8189FTV_DEBUG_RX		BIT(0)
 #define RTL8189FTV_DEBUG_IRQ		BIT(1)
 #define RTL8189FTV_DEBUG_TX		BIT(2)
+#define RTL8189FTV_DEBUG_TXREPORT	BIT(3)
 #define RTL8189FTV_CAM_ENTRIES		16
+#define RTL8189FTV_TX_REPORT_SLOTS	32
+#define RTL8189FTV_TX_REPORT_TIMEOUT_MS	200
 
 extern unsigned int rtl8189ftv_debug;
 
 struct rtl8189ftv_sta {
 	u8 macid;
+	unsigned long tid_tx_operational;
+};
+
+struct rtl8189ftv_tx_report_slot {
+	struct sk_buff *skb;
+	u16 id;
+	unsigned long deadline;
 };
 
 struct rtl8189ftv_dev {
@@ -127,6 +138,15 @@ struct rtl8189ftv_dev {
 	unsigned long tx_bytes;
 	unsigned long tx_dropped;
 	unsigned long tx_errors;
+	atomic_t tx_report_seq;
+	struct rtl8189ftv_tx_report_slot tx_report_slots[RTL8189FTV_TX_REPORT_SLOTS];
+	spinlock_t tx_report_lock; /* protects tx_report_slots */
+	struct delayed_work tx_report_work;
+	unsigned long tx_report_frames;
+	unsigned long tx_report_events;
+	unsigned long tx_report_failures;
+	unsigned long tx_report_timeouts;
+	unsigned long tx_report_unmatched;
 	u16 fw_version;
 	u16 fw_subversion;
 	u16 fw_signature;

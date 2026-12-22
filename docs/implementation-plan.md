@@ -2,7 +2,7 @@
 
 本文档规划 RTL8189FTV（RTL8188F SDIO）原生 `mac80211` 驱动的实现路线。背景、硬件参数、构建环境和硬性约束见 [README.md](../README.md) 与 [Agent.md](../Agent.md)。
 
-当前状态：**M0、M1、M2、M3、M4、M5、M6、M7 全部完成并验证**（构建骨架、SDIO 寄存器/芯片识别、上电与固件下载、eFuse 与 MAC/BB/RF/信道、mac80211 注册、RX/扫描、TX/STA、AP 与硬件 CAM 加密、稳定性/性能与清理）——后续进入 AMPDU/AMSDU、硬件 TX report、省电等优化项。
+当前状态：**M0–M8 全部完成并验证**（构建骨架、SDIO 寄存器/芯片识别、上电与固件下载、eFuse 与 MAC/BB/RF/信道、mac80211 注册、RX/扫描、TX/STA、AP 与硬件 CAM 加密、稳定性/性能与清理、AMPDU/AMSDU 与硬件 TX report）——后续剩余优化项为省电、LED/电源管理及更多客户端长稳。
 
 ---
 
@@ -411,6 +411,33 @@
 
 ---
 
+### M8：AMPDU/AMSDU 与硬件 TX report（已完成）
+
+**目标**：启用 `mac80211` 软/硬聚合能力并接入硬件 TX report，提升吞吐并为管理/状态帧提供真实 ACK/失败状态。
+
+**完成内容与验证**（完整记录见 [m8-test-report.md](./m8-test-report.md)）
+
+1. AMPDU：
+   - 启用 `IEEE80211_HW_AMPDU_AGGREGATION`，HT 能力使用 16K AMPDU + `MAX_AMSDU`。
+   - 实现 `.ampdu_action`：按对端 HT 能力配置 `AMPDU_MAX_LENGTH(0x458)` / `AMPDU_MIN_SPACE(0x45c)`，每 station/TID 维护 operational 位图；TX descriptor 置 `AGG_ENABLE/AGG_BREAK`、`AMPDU_DENSITY`、`MAX_AGG_NUM`；`RXFLTMAP1` 允许 RX BAR。
+   - `platform/rtl8189ftv_mac.c` 初始化 `AMPDU_MAX_LENGTH`、`AMPDU_MIN_SPACE`、`AMPDU_BURST_MODE`。
+2. AMSDU：
+   - 启用 `IEEE80211_HW_TX_AMSDU`、`SUPPORTS_AMSDU_IN_AMPDU` 与 `SUPPORT_FAST_XMIT`。
+   - TX 缓冲提升到 8192 字节，使用 `skb_copy_bits()` 支持 A-MSDU 非线性 skb；实测出现 3032 字节（2×1518）聚合帧。
+3. 硬件 TX report：
+   - 初始化 `REG_TX_RPT_CTRL(0x4ec)` 定时器与 `REG_TX_RPT_TIME(0x4f0)`；对未聚合且带 `REQ_TX_STATUS` 的单播帧置 `SPE_RPT` + `SW_DEFINE` 报告 ID 并延迟完成。
+   - RX 解析 C2H `CCX_TX_RPT(0x03)`：payload byte0 bit6/bit7 判失败、byte6/7 回显 12 位报告 ID；32 个 pending slot + 200 ms 超时 work，停止/卸载安全 flush。
+   - 聚合数据帧以 `IEEE80211_TX_STAT_AMPDU` 乐观完成，避免无法逐帧关联的硬件批次 report 阻塞吞吐。
+4. 验证：
+   - STA WPA2-CCMP（主机内置 AP，信道 6）：BA 会话 TID 0 RX/TX active，5 秒 TCP iperf3 约 11.9–12.8 Mbps（M7 同环境记录约 7 Mbps，信道不同仅作趋势参考）；`tx report: frames=2 events=2 fail=0 timeouts=0 unmatched=0`。
+   - AP WPA2-CCMP（主机内置客户端，GTK rekey 15 s）：TID 0/7 BA active，双向 TCP 约 7.4 / 12.8 Mbps；AP 运行中 `rmmod` 无 WARN，`tx report: frames=7 events=7 fail=0 timeouts=0 unmatched=0`。
+   - 扫描发现 29 BSS；连续 5 次 `insmod`/`rmmod` 无 WARN/oops；`make clean && make` 无 warning/error；差异 `checkpatch.pl --strict` 0 errors/0 warnings/0 checks。
+5. 已知限制：
+   - 硬件在 A-MPDU 聚合时只按批次上报少量报告，聚合数据帧仍乐观完成（但标记 `TX_STAT_AMPDU`）；逐帧真实状态仅用于未聚合的 `REQ_TX_STATUS` 帧。
+   - 启动/扫描阶段偶发 RX FIFO overflow 日志仍为后续 RX 调度优化项。
+
+---
+
 ## 3. 测试矩阵
 
 | 场景 | 工具 / 方法 | 通过标准 |
@@ -427,6 +454,8 @@
 | AP 模式（WPA2-CCMP） | `hostapd` + 客户端 | 关联、硬件加解密、组密钥/GTK rekey、重连正常 |
 | AP 多客户端 | `hostapd` + 2 客户端 | 已由 M7 验证：双客户端关联、并发 TCP、GTK rekey、60 秒长稳通过 |
 | 稳定性 | 20 次加载/卸载 + 15 次扫描 + 60 秒压测 | 已由 M7 验证：无 oops/WARN，内存/slab 无泄漏趋势 |
+| AMPDU/AMSDU | STA/AP `agg_status` + iperf3 + TX 调试日志 | 已由 M8 验证：BA 会话 active、A-MSDU 聚合帧出现、吞吐提升 |
+| 硬件 TX report | `debug=8` 卸载统计 + 管理帧 ACK | 已由 M8 验证：报告 ID 匹配、0 超时/0 未匹配 |
 
 ---
 

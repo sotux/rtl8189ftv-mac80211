@@ -9,6 +9,7 @@
 #include "rtl8189ftv.h"
 #include "rtl8189ftv_sdio.h"
 #include "rtl8189ftv_rx.h"
+#include "rtl8189ftv_tx.h"
 
 #define RTL8189FTV_REG_TRXDMA_CTRL		0x010c
 #define RTL8189FTV_REG_RXDMA_AGG_PG_TH		0x0280
@@ -55,6 +56,7 @@
 						 BIT(23) | BIT(24))
 
 #define RTL8189FTV_RX_DESC_SIZE			24
+#define RTL8189FTV_RXFLTMAP1_BAR		BIT(8)
 
 struct rtl8189ftv_rx_desc {
 	u16 pkt_len;
@@ -256,11 +258,15 @@ static void rtl8189ftv_rx_process_buffer(struct rtl8189ftv_dev *rtl,
 		}
 
 		if (desc.rpt_sel) {
+			const u8 *c2h = pkt + RTL8189FTV_RX_DESC_SIZE +
+					desc.drvinfo_sz + desc.shift;
+
 			rtl->rx_c2h++;
 			if (rtl8189ftv_debug & RTL8189FTV_DEBUG_RX)
 				dev_info(rtl->dev,
-					 "rx C2H packet len=%u (not passed to mac80211)\n",
+					 "rx C2H packet len=%u\n",
 					 desc.pkt_len);
+			rtl8189ftv_tx_report_c2h(rtl, c2h, desc.pkt_len);
 			goto next;
 		}
 
@@ -467,7 +473,8 @@ static int rtl8189ftv_rx_hw_init(struct rtl8189ftv_dev *rtl)
 				      0xffff);
 	if (ret)
 		return ret;
-	ret = rtl8189ftv_sdio_write16(rtl, RTL8189FTV_REG_RXFLTMAP1, 0x0400);
+	ret = rtl8189ftv_sdio_write16(rtl, RTL8189FTV_REG_RXFLTMAP1,
+				      0x0400 | RTL8189FTV_RXFLTMAP1_BAR);
 	if (ret)
 		return ret;
 	ret = rtl8189ftv_sdio_write16(rtl, RTL8189FTV_REG_RXFLTMAP2,

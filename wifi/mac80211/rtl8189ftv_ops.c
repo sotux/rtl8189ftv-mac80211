@@ -51,8 +51,8 @@ static struct ieee80211_supported_band rtl8189ftv_band_2ghz = {
 	.n_bitrates = ARRAY_SIZE(rtl8189ftv_2ghz_rates),
 	.ht_cap = {
 		.ht_supported = true,
-		.cap = IEEE80211_HT_CAP_SGI_20,
-		.ampdu_factor = IEEE80211_HT_MAX_AMPDU_64K,
+		.cap = IEEE80211_HT_CAP_SGI_20 | IEEE80211_HT_CAP_MAX_AMSDU,
+		.ampdu_factor = IEEE80211_HT_MAX_AMPDU_16K,
 		.ampdu_density = IEEE80211_HT_MPDU_DENSITY_16,
 		.mcs = {
 			.rx_mask = { 0xff },
@@ -265,7 +265,9 @@ static int rtl8189ftv_ops_ampdu_action(struct ieee80211_hw *hw,
 				       struct ieee80211_vif *vif,
 				       struct ieee80211_ampdu_params *params)
 {
-	return -EOPNOTSUPP;
+	struct rtl8189ftv_dev *rtl = hw->priv;
+
+	return rtl8189ftv_tx_ampdu_action(rtl, vif, params);
 }
 
 static const u32 rtl8189ftv_cipher_suites[] = {
@@ -308,6 +310,10 @@ int rtl8189ftv_wifi_register(struct rtl8189ftv_dev *rtl)
 	int ret;
 
 	ieee80211_hw_set(hw, SIGNAL_DBM);
+	ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);
+	ieee80211_hw_set(hw, AMPDU_AGGREGATION);
+	ieee80211_hw_set(hw, TX_AMSDU);
+	ieee80211_hw_set(hw, SUPPORTS_AMSDU_IN_AMPDU);
 	hw->queues = 4;
 	hw->extra_tx_headroom = 40;
 	hw->sta_data_size = sizeof(struct rtl8189ftv_sta);

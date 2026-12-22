@@ -4,7 +4,7 @@
 
 本项目的目标是用一个可独立编译、可热加载的 Out-of-Tree 内核模块，替换 Realtek 专有驱动 `rtl8189fs`（源码位于 [`../rtl8189ES_linux`](../rtl8189ES_linux)）。驱动只负责硬件相关部分，802.11 状态机、扫描、认证、关联、速率控制等交给内核 `mac80211` 子系统完成。
 
-> 当前状态：**M0–M7 全部完成**——在 M6 的 AP 模式与硬件 CAM 加密基础上，M7 完成稳定性、性能与清理验证：20 次连续 `insmod`/`rmmod`（无内存/slab 泄漏趋势、无 WARN/oops）、15 次连续完整扫描、WPA2 STA 60 秒双向压测（约 7 Mbps）与重连循环、WPA2-CCMP AP 双客户端并发与 60 秒长稳（两客户端均保持 `authorized`，无 WARN/oops，并发 TCP 约 5–7 Mbps）。最终代码 `make clean && make` 无 warning/error，`checkpatch.pl` 通过。测试详情与优化评估见 [docs/m7-test-report.md](./docs/m7-test-report.md)。当前驱动支持 STA/AP、WPA2-CCMP 硬件加解密、GTK rekey、AP 组密钥、AP 运行中安全卸载；首期仍不启用 AMPDU/AMSDU、硬件 TX report 与 AP/STA 省电。本板 eFuse 严重不完整（仅 18 字节物理数据、`0x11A` MAC 为 `0xff`），驱动按计划警告并回退随机 MAC，crystal cap/TX 功率使用默认值。后续优化方向：AMPDU/AMSDU、硬件 TX report、省电与更多客户端长稳压测（详见 M7 报告）。
+> 当前状态：**M0–M7 及 AMPDU/AMSDU、硬件 TX report 扩展已完成**——在 M6 的 AP 模式与硬件 CAM 加密、M7 稳定性验证基础上，当前驱动已启用 `mac80211` AMPDU/AMSDU（HT 16K/MAX_AMSDU、TX 聚合描述符、RX BAR 过滤、8192 字节非线性 skb 发送）与基于 C2H `CCX_TX_RPT` 的硬件 TX report（对未聚合的 `REQ_TX_STATUS` 单播帧延迟完成并回传真实 ACK/失败状态；聚合数据帧以 `TX_STAT_AMPDU` 完成）。实板验证 STA/AP WPA2-CCMP、聚合会话、A-MSDU、GTK rekey、AP 运行中安全卸载、扫描与重复加载卸载，无 WARN/oops；`make clean && make` 无 warning/error，`checkpatch.pl` 通过。测试详情见 [docs/m8-test-report.md](./docs/m8-test-report.md) 与 [docs/m7-test-report.md](./docs/m7-test-report.md)。当前仍不启用 AP/STA 省电、LED/电源管理；本板 eFuse 严重不完整（仅 18 字节物理数据、`0x11A` MAC 为 `0xff`），驱动按计划警告并回退随机 MAC，crystal cap/TX 功率使用默认值。
 >
 > 后续所有实现与验证约定见 [Agent.md](./Agent.md)，详细计划见 [docs/implementation-plan.md](./docs/implementation-plan.md)。
 
@@ -113,8 +113,8 @@ RTL8188F 系列使用“伪地址”映射到 SDIO function 1 的不同设备 ID
 
 ### 3.2 数据路径
 
-- **TX**：`mac80211` 交付 `sk_buff` -> 预留并填充 **40 字节 TX descriptor**（`TXDESC_SIZE = 40`，偏移 `TXDESC_OFFSET = 40`）-> 按 AC 选择 HIQ/MIQ/LOQ（Beacon 使用 `queue_sel=0x10` 进入 HIQ 并插到待发队列头部）-> CMD53 写入对应 TX FIFO。描述符位域见 `include/rtl8188f_xmit.h`；硬件加密时填写 `SEC_TYPE[23:22]`（WEP/TKIP=1、CCMP=3），AP 组播/广播使用组密钥时置 `EN_DESC_ID[21]` 并将 `MACID` 指向 CAM 索引。
-- **RX**：中断触发后从 RX0 FIFO 通过 CMD53 读取数据 -> 每条记录前有 **24 字节 RX status descriptor** -> 解析长度、速率、加密、PHY 状态等信息，剥离 descriptor 与 driver info 后通过 `ieee80211_rx_irqsafe()` 上交 `mac80211`。RX status `security` 非零且 `swdec=0` 时上报 `RX_FLAG_DECRYPTED`（硬件已解密）。位域见 `include/rtl8188f_xmit.h` 中的 `RX_STATUS_DESC_*_8188F` 宏。
+- **TX**：`mac80211` 交付 `sk_buff` -> 预留并填充 **40 字节 TX descriptor**（`TXDESC_SIZE = 40`，偏移 `TXDESC_OFFSET = 40`）-> 按 AC 选择 HIQ/MIQ/LOQ（Beacon 使用 `queue_sel=0x10` 进入 HIQ 并插到待发队列头部）-> CMD53 写入对应 TX FIFO。描述符位域见 `include/rtl8188f_xmit.h`；硬件加密时填写 `SEC_TYPE[23:22]`（WEP/TKIP=1、CCMP=3），AP 组播/广播使用组密钥时置 `EN_DESC_ID[21]` 并将 `MACID` 指向 CAM 索引。启用 AMPDU/AMSDU 后，TID 会话 operational 的 QoS 单播帧置 `AGG_ENABLE[12]`、`AMPDU_DENSITY[22:20]` 与 `MAX_AGG_NUM[21:17]=0x1f`，其余置 `AGG_BREAK[16]`；mac80211 fast-xmit 软件聚合的 A-MSDU 通过 `skb_copy_bits()` 支持非线性 skb（发送缓冲区 8192 字节）。需要真实 TX status 的未聚合单播帧（管理帧/EAPOL 等）置 `SPE_RPT[19]` 与 `SW_DEFINE` 报告 ID，由硬件 `C2H_CCX_TX_RPT` 回传 ACK/失败状态。
+- **RX**：中断触发后从 RX0 FIFO 通过 CMD53 读取数据 -> 每条记录前有 **24 字节 RX status descriptor** -> 解析长度、速率、加密、PHY 状态等信息，剥离 descriptor 与 driver info 后通过 `ieee80211_rx_irqsafe()` 上交 `mac80211`。RX status `security` 非零且 `swdec=0` 时上报 `RX_FLAG_DECRYPTED`（硬件已解密）；`rpt_sel=1` 的 C2H 报文交给 `rtl8189ftv_tx_report_c2h()` 解析硬件 TX report，不上交 mac80211。`RXFLTMAP1` 允许 RX BAR（BIT8）以支持 RX Block Ack。位域见 `include/rtl8188f_xmit.h` 中的 `RX_STATUS_DESC_*_8188F` 宏。
 - **AP / 加密**：AP 使用 `MSR` linktype 3、Beacon 寄存器与 `ieee80211_beacon_get()`；客户端 `sta_add` 分配 MACID（1–15，0 保留给组播/广播），通过 H2C `0x40` 配置每 MACID 速率掩码、通过 H2C `0x01` 上报媒体状态（AP 启动用 role 0，AP 客户端用 role STA=1）。硬件加密通过 16 项 CAM 完成，密钥管理见 `wifi/mac80211/rtl8189ftv_crypto.c`。
 - **中断与休眠**：SDIO 寄存器访问可能休眠，严禁在硬中断上下文中直接访问设备。使用线程化中断 / 工作队列处理 RX 与 TX 完成。
 
@@ -155,10 +155,10 @@ rtl8189ftv-mac80211/
 │   └── rtl8189ftv_phy.c      # BB/RF 初始化表、信道、功率、校准（M3）
 ├── wifi/
 │   └── mac80211/
-│       ├── rtl8189ftv_ops.c     # ieee80211_ops（STA/AP、set_key 等，M3–M6）
-│       ├── rtl8189ftv_rx.c      # RX 中断/工作队列、descriptor 解析、RX 过滤（M4/M6）
+│       ├── rtl8189ftv_ops.c     # ieee80211_ops（STA/AP、set_key、AMPDU/AMSDU 能力，M3–M8）
+│       ├── rtl8189ftv_rx.c      # RX 中断/工作队列、descriptor/C2H 解析、RX 过滤（M4/M6/M8）
 │       ├── rtl8189ftv_tx.h      # TX/STA/AP 接口声明
-│       ├── rtl8189ftv_tx.c      # TX 描述符、队列流控、H2C、STA/AP 与 Beacon（M5/M6）
+│       ├── rtl8189ftv_tx.c      # TX 描述符、队列流控、H2C、STA/AP、Beacon、AMPDU/TX report（M5/M6/M8）
 │       ├── rtl8189ftv_crypto.h  # CAM/加密接口声明
 │       └── rtl8189ftv_crypto.c  # 16 项 CAM、密钥配置、硬件加解密（M6）
 ├── docs/
@@ -334,7 +334,7 @@ ip link set wlan0 up
 iw dev wlan0 scan | head -50
 ```
 
-调试时可加载 `insmod /tmp/rtl8189ftv.ko debug=7`（bit0：RX 帧信息，bit1：中断/HISR/HIMR 信息，bit2：TX 描述符/队列/关联信息）；默认 `debug=0` 不输出逐帧日志。
+调试时可加载 `insmod /tmp/rtl8189ftv.ko debug=15`（bit0：RX 帧信息，bit1：中断/HISR/HIMR 信息，bit2：TX 描述符/队列/关联信息，bit3：TX report/C2H）；默认 `debug=0` 不输出逐帧日志。
 
 基础功能验证建议：
 
@@ -388,6 +388,7 @@ ip addr add 192.168.50.1/24 dev wlan0
 | M5 | 已完成 | TX 路径、STA 模式、H2C 与软件加密 | WPA2 关联、DHCP、ping、iperf3 双向传输通过 |
 | M6 | 已完成 | AP 模式、硬件 CAM 加密与稳定性 | hostapd 正常启动，开放/WPA2-CCMP 客户端关联、DHCP、组密钥、重连/重密钥与 iperf3 通过；AP 运行中 `rmmod` 无 WARN/oops |
 | M7 | 已完成 | 稳定性、性能、双客户端验证与清理 | 20 次加载/卸载与 slab/内存检查、15 次连续扫描、STA 60 s 压测、AP 双客户端并发/60 s 长稳均无 WARN/oops；编译无 warning、`checkpatch` 通过；优化项已评估归档 |
+| M8 | 已完成 | AMPDU/AMSDU 与硬件 TX report | 启用 mac80211 AMPDU/AMSDU，完成 TX 聚合描述符、RX BAR、A-MSDU 非线性 skb 与 C2H TX report 解析；STA/AP WPA2-CCMP 吞吐提升，BA 会话 active，状态帧 report 全部匹配无超时；`checkpatch` 通过 |
 
 ---
 
@@ -436,5 +437,6 @@ ip addr add 192.168.50.1/24 dev wlan0
 - [Agent.md](./Agent.md)：AI/开发者的实现约束、构建命令、验证清单与常见陷阱。
 - [实现计划](./docs/implementation-plan.md)：分阶段实现路线、测试矩阵与验收标准。
 - [M7 测试报告](./docs/m7-test-report.md)：加载卸载、连续扫描、STA/AP 长稳、双客户端与优化评估记录。
+- [M8 测试报告](./docs/m8-test-report.md)：AMPDU/AMSDU 与硬件 TX report 实现、STA/AP 验证与已知限制。
 - [固件对比报告](./docs/firmware-comparison.md)：OpenWrt 上游、Realtek 厂商源码数组与开源 open-rtl8188-fw 的功能与吞吐对比。
 - `docs/`：后续开发相关文档（设计说明、寄存器笔记、调试记录、测试报告、计划等）统一放在该目录下。

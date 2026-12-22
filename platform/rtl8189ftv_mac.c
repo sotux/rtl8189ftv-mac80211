@@ -247,6 +247,11 @@ int rtl8189ftv_mac_init_queues(struct rtl8189ftv_dev *rtl)
 #define RTL8189FTV_REG_NAV_UPPER		0x0652
 #define RTL8189FTV_REG_HMTFR			0x01cc
 #define RTL8189FTV_REG_AMPDU_MAX_TIME		0x0456
+#define RTL8189FTV_REG_AMPDU_MAX_LENGTH		0x0458
+#define RTL8189FTV_REG_AMPDU_MIN_SPACE		0x045c
+#define RTL8189FTV_REG_AMPDU_BURST_MODE		0x04bc
+#define RTL8189FTV_REG_TX_RPT_CTRL		0x04ec
+#define RTL8189FTV_REG_TX_RPT_TIME		0x04f0
 #define RTL8189FTV_REG_HT_SINGLE_AMPDU		0x04c7
 #define RTL8189FTV_REG_MAX_AGGR_NUM		0x04ca
 #define RTL8189FTV_REG_ARFR0			0x0444
@@ -266,6 +271,7 @@ int rtl8189ftv_mac_init_queues(struct rtl8189ftv_dev *rtl)
 #define RTL8189FTV_CAM_CMD_INVALIDATE		BIT(30)
 #define RTL8189FTV_NAV_UPPER_UNIT		128
 #define RTL8189FTV_GPIO_MUXCFG_IO_SEL_ENBT	BIT(5)
+#define RTL8189FTV_TX_RPT_CTRL_TIMER_ENABLE	BIT(1)
 
 int rtl8189ftv_mac_init_tx(struct rtl8189ftv_dev *rtl)
 {
@@ -428,6 +434,38 @@ int rtl8189ftv_mac_init_tx(struct rtl8189ftv_dev *rtl)
 	if (ret)
 		return ret;
 	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_PIFS, 0x00);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_AMPDU_MAX_LENGTH,
+				      0x00003fff);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_read8(rtl, RTL8189FTV_REG_AMPDU_MIN_SPACE,
+				    &val8);
+	if (ret)
+		return ret;
+	val8 = (val8 & ~0x7) | 0x7;
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_AMPDU_MIN_SPACE,
+				     val8);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_AMPDU_BURST_MODE,
+				     0x5f);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_read8(rtl, RTL8189FTV_REG_TX_RPT_CTRL, &val8);
+	if (ret)
+		return ret;
+	val8 |= RTL8189FTV_TX_RPT_CTRL_TIMER_ENABLE;
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_TX_RPT_CTRL, val8);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_TX_RPT_CTRL + 1,
+				     0x02);
+	if (ret)
+		return ret;
+	ret = rtl8189ftv_sdio_write16(rtl, RTL8189FTV_REG_TX_RPT_TIME,
+				      0xcdf0);
 	if (ret)
 		return ret;
 	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_ARFR0, 0x00000010);

@@ -10,6 +10,7 @@ struct ieee80211_vif;
 struct ieee80211_bss_conf;
 struct ieee80211_sta;
 struct ieee80211_tx_control;
+struct ieee80211_ampdu_params;
 struct ieee80211_tx_queue_params;
 struct sk_buff;
 
@@ -42,5 +43,10 @@ int rtl8189ftv_tx_sta_add(struct rtl8189ftv_dev *rtl,
 int rtl8189ftv_tx_sta_remove(struct rtl8189ftv_dev *rtl,
 			     struct ieee80211_vif *vif,
 			     struct ieee80211_sta *sta);
+int rtl8189ftv_tx_ampdu_action(struct rtl8189ftv_dev *rtl,
+			       struct ieee80211_vif *vif,
+			       struct ieee80211_ampdu_params *params);
+void rtl8189ftv_tx_report_c2h(struct rtl8189ftv_dev *rtl, const u8 *data,
+			      u16 len);
 
 #endif /* _RTL8189FTV_TX_H */
