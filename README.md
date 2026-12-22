@@ -119,6 +119,7 @@ RTL8188F 系列使用“伪地址”映射到 SDIO function 1 的不同设备 ID
   - **硬件 CAM 加速（`flags=0x1`, `hw_key_idx>=0`）**：WEP40/WEP104、TKIP、CCMP（WPA2、WPA3-SAE/OWE、WPA3-Enterprise、过渡模式的单播/组播数据均走硬件；CCMP 加 `SW_MGMT_TX` 使受保护的 MFP 管理帧走软件）。
   - **mac80211 软件处理（`set_key` 返回 `-EOPNOTSUPP`）**：BIP 管理密钥（keyidx 4/5：AES-CMAC、BIP-CMAC-256、BIP-GMAC-128/256）以及 RTL8189F 无硬件 CAM 支持的 CCMP-256/GCMP/GCMP-256 数据密钥。H5 内核 `ccm(aes)`/`gcm(aes)`/`cmac(aes)` 由 `ccm-aes-ce`/`gcm-aes-ce`/`cmac-aes-ce` CPU 加密引擎实现。
   - 已实板验证纯 WPA3-SAE、OWE、`sae-compat` WPA2 客户端关联与 MFP，PTK/GTK 均确认进入硬件 CAM（`flags=0x1`），BIP 为软件密钥（`flags=0x0`）；`sae+gcmp256`、`sae+ccmp256` 的 AP 启动与软件密钥安装通过。详细信息见 [docs/m9-test-report.md](./docs/m9-test-report.md) 第 11 节。
+- **Survey / ACS / 802.11k**：实现 `.get_survey`（`wifi/mac80211/rtl8189ftv_survey.c`）。利用 RTL8188F/RTL8189F 的硬件 CLM（`0x890` bit0 触发、`0x894[15:0]` 16 ms 周期、`0x8b4` bit16 ready、`0x8d0[15:0]` busy 4 µs 计数）测量每信道 CCA busy 比例；用 `0x80c` bit25/`0x8f8`/`0xc50` 采样 in-band noise floor。每次信道切换累计该信道 active time、完成忙/噪声采样并在 `iw survey dump` 中返回 `time/time_busy/noise/IN_USE`；hostapd ACS 可使用 survey-based 算法（不再出现 `ACS: Unable to collect survey data`），802.11k 信道负载/噪声类报告具备驱动数据来源。
 - **中断与休眠**：SDIO 寄存器访问可能休眠，严禁在硬中断上下文中直接访问设备。RX 与 TX 使用 `alloc_workqueue(WQ_HIGHPRI | WQ_MEM_RECLAIM)` 创建的专用 `rtl->wq`；停止/卸载路径统一 cancel/destroy，避免 `system_wq` 与模块生命周期竞争。
 
 ### 3.3 硬件初始化顺序（厂商流程摘要）
@@ -337,7 +338,7 @@ ip link set wlan0 up
 iw dev wlan0 scan | head -50
 ```
 
-调试时可加载 `insmod /tmp/rtl8189ftv.ko debug=15`（bit0：RX 帧信息，bit1：中断/HISR/HIMR 信息，bit2：TX 描述符/队列/关联信息，bit3：TX report/C2H）；默认 `debug=0` 不输出逐帧日志。
+调试时可加载 `insmod /tmp/rtl8189ftv.ko debug=31`（bit0：RX 帧信息，bit1：中断/HISR/HIMR 信息，bit2：TX 描述符/队列/关联信息，bit3：TX report/C2H，bit4：survey/CLM 调试）；默认 `debug=0` 不输出逐帧日志。
 
 基础功能验证建议：
 

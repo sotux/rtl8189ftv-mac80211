@@ -180,7 +180,7 @@ hostapd: phy0-ap0: AP-DISABLED
 
 - 加载修复模块后 hostapd 完成 ACS 并输出 `interface state ACS->ENABLED`、`AP-ENABLED`；`iw dev` 显示 AP `phy1-ap0`、MAC `12:01:36:7c:3a:04`、channel 9、width 40MHz。
 - 主机 `wlp0s20f3` 以 WPA2 关联成功（`AP-STA-CONNECTED`、`EAPOL-4WAY-HS-COMPLETED`），`ping -I wlp0s20f3 192.168.1.1` 3/3 通过；等待超过 30 s 后 `ubus call network.wireless status` 仍为 `up=true, disabled=false`。
-- 备注：日志中 `ACS: Unable to collect survey data` 是因为驱动未实现 `.get_survey`，hostapd 会回退扫描选信道；另有周期性 `beacon valid timeout` 警告（不影响 AP 启用/客户端关联，可后续单独优化 beacon valid 轮询超时）。
+- 备注：当时日志中的 `ACS: Unable to collect survey data` 是因为驱动尚未实现 `.get_survey`（已在本报告第 12 节补齐，补后 ACS 走 survey-based 算法）；另有周期性 `beacon valid timeout` 警告（不影响 AP 启用/客户端关联，可后续单独优化 beacon valid 轮询超时）。
 
 ## 11. 现代加密兼容性与硬件加速确认
 
@@ -206,3 +206,28 @@ hostapd: phy0-ap0: AP-DISABLED
 
 - 主机 Ubuntu 的 NetworkManager 仅支持 `tkip/ccmp` pairwise，无法做 GCMP/GCMP-256/CCMP-256 客户端关联与吞吐测试；已确认 AP 启动、hostapd 密钥配置以及 mac80211 软件密钥安装路径正常。纯 WPA3-SAE 与 OWE 已实际验证空口关联、MFP 与 CCMP 硬件 CAM 加速。
 - 切换加密套件时观察过 hostapd `Reload config for bss` 报 `nl80211: kernel reports: key addition failed`，随后 hostapd 自动 `Restart interface` 并 `AP-ENABLED`；这是 hostapd 在原 BIP/数据密钥未完全清理时热替换不同 cipher 的重载路径，完整重启接口（及正常 LuCI 保存应用）无此错误，与驱动 CAM 无关。
+
+
+## 12. `.get_survey`（ACS / 802.11k 信道 survey）实现与验证
+
+实现：
+
+- 新增 `wifi/mac80211/rtl8189ftv_survey.c/.h`，在 `ieee80211_ops` 注册 `.get_survey`，并在 `ops_start/stop/config` 的信道切换边界做 survey 统计。
+- 每信道维护累计 active time（`ktime_get_boottime_ns()`，单位 ms 输出）、CCA busy 比例和 noise floor。
+- 硬件 CLM 寄存器（来自 Realtek phydm `hal/phydm/phydm_ccx.c`，GPL-2.0）：
+  - `0x0890` bit0：CLM trigger；启动前执行 CCX restart（`0x0890[2:0]=0`、bit8 0→1），否则 `0x08b4` bit16 不会置 ready（实测确认）。
+  - `0x0894[15:0]`：CLM period（4 µs 单位，驱动采用 16 ms = 4000）。
+  - `0x08b4` bit16：CLM report ready；`0x08d0[15:0]`：busy 计数（4 µs），`busy% = result * 100 / period`。
+- Noise floor 采样（来自 phydm `phydm_noisemonitor.c` N-series）：`0x080c` bit25 停止 idle power report 更新，读取 `0x08f8[7:0]`（5 次，`(s8)raw / 2` 平均），再读取 `0x0c50[7:0]` IGI（清 bit7），`noise = -110 + igi + avg`。采样完毕恢复 `0x080c` bit25=0。
+- `get_survey`（idx 0 时刷新当前信道 CLM+噪声，再返回索引信道）输出 `SURVEY_INFO_TIME | TIME_BUSY | NOISE_DBM | IN_USE`；不在运行状态返回 `-EIO`，索引越界返回 `-ENOENT`。调试位 `debug=16`（bit4）输出 CLM start/finish/result。
+
+实板验证（OpenWrt 25.12.7 / Linux 6.12.122，`sae-compat` AP，`channel auto`、HT40）：
+
+- `wifi up` 后 hostapd ACS 日志只有正常的 `ACS-STARTED` → `ACS-COMPLETED freq=2412 channel=1` → `AP-ENABLED`，不再出现 `ACS: Unable to collect survey data`、`Survey based ACS failed`、`missing noise floor` 或 `missing RX and busy time`（旧节中的错误日志已消失）。
+- `iw dev <ap> survey dump` 对所有 2.4G 信道均输出有效字段，例如：
+  - channel 1（in use）：noise -64 dBm，active time 33233 ms，busy time 22930 ms
+  - channel 2：noise -73 dBm，active time 592 ms，busy time 195 ms
+  - channel 3：noise -85 dBm，active time 592 ms，busy time 307 ms
+  - 其余 channel 4–13 同样具有 noise/active/busy 数据
+- `debug=16` 采样日志确认 CLM 结果（例：`ch=9 result=1838/4000 busy=46%`、`ch=12 result=2643/4000 busy=66%`，4 µs 计数换算合理）。
+- 该实现为 802.11k 的 channel load/noise 类报告提供驱动数据源；hostapd ACS 已实际使用 survey-based 选信道。

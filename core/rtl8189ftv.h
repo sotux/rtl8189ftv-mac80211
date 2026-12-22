@@ -76,7 +76,9 @@ struct ieee80211_vif;
 #define RTL8189FTV_DEBUG_IRQ		BIT(1)
 #define RTL8189FTV_DEBUG_TX		BIT(2)
 #define RTL8189FTV_DEBUG_TXREPORT	BIT(3)
+#define RTL8189FTV_DEBUG_SURVEY		BIT(4)
 #define RTL8189FTV_CAM_ENTRIES		16
+#define RTL8189FTV_SURVEY_CHANNELS	15
 #define RTL8189FTV_TX_REPORT_SLOTS	32
 #define RTL8189FTV_TX_REPORT_TIMEOUT_MS	200
 
@@ -86,6 +88,14 @@ struct rtl8189ftv_sta {
 	u8 macid;
 	u8 rate_id;
 	unsigned long tid_tx_operational;
+};
+
+struct rtl8189ftv_survey_entry {
+	u64 time_ns;
+	u8 busy_pct;
+	s8 noise;
+	bool busy_valid;
+	bool noise_valid;
 };
 
 struct rtl8189ftv_tx_report_slot {
@@ -171,6 +181,13 @@ struct rtl8189ftv_dev {
 	u8 crystal_cap;
 	u8 channel_plan;
 	u8 current_channel;
+	struct rtl8189ftv_survey_entry survey[RTL8189FTV_SURVEY_CHANNELS];
+	u64 survey_channel_start_ns;
+	u8 survey_channel;
+	u8 survey_clm_channel;
+	u16 survey_clm_period;
+	bool survey_clm_active;
+	bool survey_enabled;
 };
 
 #endif /* _RTL8189FTV_H */

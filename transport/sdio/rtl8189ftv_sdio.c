@@ -18,6 +18,7 @@
 #include "rtl8189ftv_rx.h"
 #include "rtl8189ftv_tx.h"
 #include "rtl8189ftv_crypto.h"
+#include "rtl8189ftv_survey.h"
 #include "rtl8189ftv_ops.h"
 
 #define RTL8189FTV_SDIO_LOCAL_DEVICE_ID	0
@@ -661,6 +662,7 @@ static int rtl8189ftv_probe(struct sdio_func *func,
 		dev_err(&func->dev, "crypto init failed: %d\n", ret);
 		goto err_tx_cleanup;
 	}
+	rtl8189ftv_survey_init(rtl);
 
 	ret = rtl8189ftv_wifi_register(rtl);
 	if (ret) {

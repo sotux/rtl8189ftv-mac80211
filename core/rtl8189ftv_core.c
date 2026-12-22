@@ -7,7 +7,7 @@
 
 unsigned int rtl8189ftv_debug;
 module_param_named(debug, rtl8189ftv_debug, uint, 0644);
-MODULE_PARM_DESC(debug, "Debug mask (bit0: RX, bit1: IRQ, bit2: TX, bit3: TX report/C2H)");
+MODULE_PARM_DESC(debug, "Debug mask (bit0: RX, bit1: IRQ, bit2: TX, bit3: TX report/C2H, bit4: survey)");
 
 static int __init rtl8189ftv_init(void)
 {

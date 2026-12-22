@@ -10,6 +10,7 @@
 #include "rtl8189ftv_tx.h"
 #include "rtl8189ftv_crypto.h"
 #include "rtl8189ftv_ops.h"
+#include "rtl8189ftv_survey.h"
 
 static struct ieee80211_channel rtl8189ftv_2ghz_channels[] = {
 	{ .band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1 },
@@ -95,6 +96,10 @@ static int rtl8189ftv_ops_start(struct ieee80211_hw *hw)
 
 	rtl8189ftv_rx_start(rtl);
 	rtl8189ftv_tx_start(rtl);
+	rtl8189ftv_survey_enable(rtl);
+	if (conf->chandef.chan)
+		rtl8189ftv_survey_channel_enter(rtl,
+						conf->chandef.chan->hw_value);
 	return 0;
 }
 
@@ -102,6 +107,7 @@ static void rtl8189ftv_ops_stop(struct ieee80211_hw *hw, bool suspend)
 {
 	struct rtl8189ftv_dev *rtl = hw->priv;
 
+	rtl8189ftv_survey_disable(rtl);
 	rtl8189ftv_tx_stop(rtl);
 	rtl8189ftv_rx_stop(rtl);
 	dev_info(rtl->dev, "mac80211 stop%s\n", suspend ? " (suspend)" : "");
@@ -129,6 +135,7 @@ static int rtl8189ftv_ops_config(struct ieee80211_hw *hw, int radio_idx,
 	struct rtl8189ftv_dev *rtl = hw->priv;
 	struct ieee80211_conf *conf = &hw->conf;
 	bool ht40, sec_ch_above;
+	int ret;
 
 	if (!(changed & IEEE80211_CONF_CHANGE_CHANNEL) ||
 	    !conf->chandef.chan)
@@ -138,8 +145,14 @@ static int rtl8189ftv_ops_config(struct ieee80211_hw *hw, int radio_idx,
 	sec_ch_above = ht40 &&
 		       conf->chandef.center_freq1 > conf->chandef.chan->center_freq;
 
-	return rtl8189ftv_phy_config_channel(rtl, conf->chandef.chan->hw_value,
-					     ht40, sec_ch_above);
+	rtl8189ftv_survey_channel_leave(rtl);
+	ret = rtl8189ftv_phy_config_channel(rtl,
+					    conf->chandef.chan->hw_value,
+					    ht40, sec_ch_above);
+	if (!ret)
+		rtl8189ftv_survey_channel_enter(rtl,
+						conf->chandef.chan->hw_value);
+	return ret;
 }
 
 static void rtl8189ftv_ops_configure_filter(struct ieee80211_hw *hw,
@@ -319,6 +332,7 @@ const struct ieee80211_ops rtl8189ftv_ops = {
 	.wake_tx_queue = ieee80211_handle_wake_tx_queue,
 	.sw_scan_start = rtl8189ftv_ops_sw_scan_start,
 	.sw_scan_complete = rtl8189ftv_ops_sw_scan_complete,
+	.get_survey = rtl8189ftv_survey_get,
 };
 
 int rtl8189ftv_wifi_register(struct rtl8189ftv_dev *rtl)
