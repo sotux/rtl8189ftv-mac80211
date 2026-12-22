@@ -273,12 +273,25 @@ static int rtl8189ftv_ops_ampdu_action(struct ieee80211_hw *hw,
 	return rtl8189ftv_tx_ampdu_action(rtl, vif, params);
 }
 
+/*
+ * WEP, TKIP and CCMP are uploaded to the hardware CAM.  The remaining
+ * suites have no hardware support in RTL8189F, but mac80211 can handle
+ * them in software (with AES instructions on the host CPU), so advertise
+ * them for modern WPA3/OWE/GCMP configurations and return -EOPNOTSUPP
+ * from set_key() for those keys.
+ */
 static const u32 rtl8189ftv_cipher_suites[] = {
 	WLAN_CIPHER_SUITE_WEP40,
 	WLAN_CIPHER_SUITE_WEP104,
 	WLAN_CIPHER_SUITE_TKIP,
 	WLAN_CIPHER_SUITE_CCMP,
+	WLAN_CIPHER_SUITE_CCMP_256,
+	WLAN_CIPHER_SUITE_GCMP,
+	WLAN_CIPHER_SUITE_GCMP_256,
 	WLAN_CIPHER_SUITE_AES_CMAC,
+	WLAN_CIPHER_SUITE_BIP_CMAC_256,
+	WLAN_CIPHER_SUITE_BIP_GMAC_128,
+	WLAN_CIPHER_SUITE_BIP_GMAC_256,
 };
 
 const struct ieee80211_ops rtl8189ftv_ops = {
@@ -315,6 +328,7 @@ int rtl8189ftv_wifi_register(struct rtl8189ftv_dev *rtl)
 
 	ieee80211_hw_set(hw, SIGNAL_DBM);
 	ieee80211_hw_set(hw, AMPDU_AGGREGATION);
+	ieee80211_hw_set(hw, MFP_CAPABLE);
 	hw->queues = 4;
 	hw->extra_tx_headroom = 40;
 	hw->sta_data_size = sizeof(struct rtl8189ftv_sta);

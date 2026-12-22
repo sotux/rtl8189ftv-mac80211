@@ -154,6 +154,11 @@ int rtl8189ftv_crypto_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	u16 ctrl;
 	int idx, ret;
 
+	/*
+	 * Management keys (BIP keyidx 4/5) are always handled in software
+	 * by mac80211.  Unsupported ciphers below also fall back to software
+	 * through -EOPNOTSUPP.
+	 */
 	if (key->keyidx > 3)
 		return -EOPNOTSUPP;
 

@@ -181,3 +181,28 @@ hostapd: phy0-ap0: AP-DISABLED
 - 加载修复模块后 hostapd 完成 ACS 并输出 `interface state ACS->ENABLED`、`AP-ENABLED`；`iw dev` 显示 AP `phy1-ap0`、MAC `12:01:36:7c:3a:04`、channel 9、width 40MHz。
 - 主机 `wlp0s20f3` 以 WPA2 关联成功（`AP-STA-CONNECTED`、`EAPOL-4WAY-HS-COMPLETED`），`ping -I wlp0s20f3 192.168.1.1` 3/3 通过；等待超过 30 s 后 `ubus call network.wireless status` 仍为 `up=true, disabled=false`。
 - 备注：日志中 `ACS: Unable to collect survey data` 是因为驱动未实现 `.get_survey`，hostapd 会回退扫描选信道；另有周期性 `beacon valid timeout` 警告（不影响 AP 启用/客户端关联，可后续单独优化 beacon valid 轮询超时）。
+
+## 11. 现代加密兼容性与硬件加速确认
+
+目标：确认驱动兼容 OpenWrt 25.12 的现代加密模式（WPA3-SAE、OWE、WPA3 过渡、GCMP/CCMP-256 等），并确保可硬件加速的算法仍使用 `RTL8189F` 的 CAM。
+
+实现：
+
+- `wifi/mac80211/rtl8189ftv_ops.c`：`rtl8189ftv_cipher_suites[]` advertise `WEP40/WEP104/TKIP/CCMP/CCMP-256/GCMP/GCMP-256/AES-CMAC/BIP-CMAC-256/BIP-GMAC-128/BIP-GMAC-256`，并设置 `IEEE80211_HW_MFP_CAPABLE`（对应 `hwflags` 中 `MFP_CAPABLE`）。
+- 硬件能力边界：`RTL8189F` 的 TX `SEC_TYPE[23:22]` 仅支持 `RC4(WEP/TKIP)=1`、`AES-CCMP=3`，CAM 每项只写入 16 字节密钥，不支持 CCMP-256/GCMP/GCMP-256，也没有 BIP 硬件引擎。`rtl8189ftv_crypto_set_key()` 仍只把 WEP/TKIP/CCMP（keyidx 0–3）写入 CAM；BIP keyidx 4/5 及上述现代套件返回 `-EOPNOTSUPP`，由 mac80211 软件处理（不设置 `SW_CRYPTO_CONTROL`）。
+- 软件路径在板端 `/proc/crypto` 可见 `ccm(aes)`/`gcm(aes)`/`cmac(aes)` 分别由 `ccm-aes-ce`/`gcm-aes-ce`/`cmac-aes-ce` 提供，即 H5 CPU 加密引擎加速（不占用 Wi-Fi 硬件 CAM）。
+
+实板验证（OpenWrt 25.12.7 / Linux 6.12.122；驱动热加载；主机 `wlp0s20f3` + NetworkManager；调试键位来自 `/sys/kernel/debug/ieee80211/phy2/keys/*`，`flags=0x1` 表示 `KEY_FLAG_UPLOADED_TO_HARDWARE`）：
+
+| 测试模式 | 结果 | 密钥与硬件加速 |
+| --- | --- | --- |
+| `sae`（纯 WPA3-Personal，SAE + MFP CCMP） | 主机 `key-mgmt sae` 关联成功：`AP-STA-CONNECTED auth_alg=sae`、MFP yes、`EAPOL-4WAY-HS-COMPLETED`；`ping -I wlp0s20f3 192.168.1.1` 4/4 | PTK `00-0f-ac:4` keyidx 0 `flags=0x1 hw_idx=1`（CAM）；GTK `00-0f-ac:4` keyidx 1 `flags=0x1 hw_idx=0`（CAM）；BIP `00-0f-ac:6` keyidx 4 `flags=0x0`（软件） |
+| `owe`（OWE + MFP CCMP） | 主机 `key-mgmt owe` 关联成功（`authorized: yes`、MFP yes、4 次握手完成，OWE PTK workaround 重连后仍成功） | PTK/GTK CCMP `flags=0x1 hw_idx=0/1`（CAM）；BIP AES-CMAC `flags=0x0`（软件） |
+| `sae-compat`（用户原配置） | AP 自动 ACS（channel 4、HT40）后 `AP-ENABLED`；主机 WPA2 客户端关联成功（`authenticated/associated/authorized`、4 次握手完成） | PTK/GTK CCMP `flags=0x1 hw_idx=0/1`（CAM）；BIP AES-CMAC keyidx 4 `flags=0x0`（软件） |
+| `sae+ccmp256` | hostapd `AP-ENABLED`；生成 `wpa_pairwise=CCMP-256`、`group_mgmt_cipher=BIP-CMAC-256`；密钥安装成功 | 组密钥 `00-0f-ac:10`（CCMP-256）/IGTK `00-0f-ac:13`（BIP-CMAC-256）均 `flags=0x0`（mac80211 软件，CE 加速） |
+| `sae+gcmp256` | hostapd `AP-ENABLED`；生成 `wpa_pairwise=GCMP-256`、`group_mgmt_cipher=BIP-GMAC-256`；密钥安装成功 | 组密钥 `00-0f-ac:9`（GCMP-256）/IGTK `00-0f-ac:12`（BIP-GMAC-256）均 `flags=0x0`（软件） |
+
+说明：
+
+- 主机 Ubuntu 的 NetworkManager 仅支持 `tkip/ccmp` pairwise，无法做 GCMP/GCMP-256/CCMP-256 客户端关联与吞吐测试；已确认 AP 启动、hostapd 密钥配置以及 mac80211 软件密钥安装路径正常。纯 WPA3-SAE 与 OWE 已实际验证空口关联、MFP 与 CCMP 硬件 CAM 加速。
+- 切换加密套件时观察过 hostapd `Reload config for bss` 报 `nl80211: kernel reports: key addition failed`，随后 hostapd 自动 `Restart interface` 并 `AP-ENABLED`；这是 hostapd 在原 BIP/数据密钥未完全清理时热替换不同 cipher 的重载路径，完整重启接口（及正常 LuCI 保存应用）无此错误，与驱动 CAM 无关。

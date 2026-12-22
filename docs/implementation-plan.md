@@ -356,10 +356,10 @@
 
 **实现内容**
 
-- 接口与回调：`wiphy->interface_modes` 增加 `BIT(NL80211_IFTYPE_AP)`，`max_ap_assoc_sta=15`；实现 `.start_ap` / `.stop_ap` / `.set_tim` / `.set_key`，`cipher_suites` 最初 advertise WEP40/WEP104/TKIP/CCMP，后续补充 AES-CMAC（BIP 由 mac80211 软件处理）以支持 `sae-compat`/802.11w。
+- 接口与回调：`wiphy->interface_modes` 增加 `BIT(NL80211_IFTYPE_AP)`，`max_ap_assoc_sta=15`；实现 `.start_ap` / `.stop_ap` / `.set_tim` / `.set_key`。初始 advertise WEP40/WEP104/TKIP/CCMP；为支持 OpenWrt 现代加密，后续补充 `AES-CMAC/BIP-CMAC-256/BIP-GMAC-128/BIP-GMAC-256` 与 `CCMP-256/GCMP/GCMP-256` 并置 `MFP_CAPABLE`：WEP/TKIP/CCMP 走硬件 CAM，其余由 mac80211 软件处理。
 - AP Beacon：`MSR` linktype=AP(3)，本机 MAC/BSSID；初始化 `BCN_CTRL(0x550)`、`ATIMWND(0x55a)=0x0c`、`TSFTR_SYN_OFFSET(0x518)=0x7fff`、`DUAL_TSF_RST(0x553)=BIT(0)`、`CCK_CHECK(0x454)` 清 bit5；`start_ap` 写 `BCN_INTERVAL(0x554)`；Beacon work 通过 `ieee80211_beacon_get()` 获取模板，清 `TDECTRL(0x208)+2` BCN_VALID 与 `DWBCN1_CTRL(0x228)+2` SW_BCN_SEL，以 `queue_sel=0x10`（BEACON→HIQ）发送并轮询 BCN_VALID；Beacon 帧在待发队列中优先插到队首，避免数据流量下 beacon 更新超时；`BSS_CHANGED_BEACON_ENABLED`/`BSS_CHANGED_BEACON`/`.set_tim` 触发更新。
 - AP 客户端管理与 RX 过滤：`sta_add` 分配 MACID（1–15，0 保留给组播/广播），H2C `0x40` 设置每 MACID 速率掩码，H2C `0x01` 上报媒体状态（AP 启动 role 0/macid 0，客户端 role STA=1）；`sta_remove` 上报断开并释放 MACID。AP 模式下清除 `RCR_CHECK_BSSID_MATCH|CHECK_BSSID_BEACON` 并允许 `ACCEPT_PM`/PS-Poll。
-- 硬件加密：新增 `wifi/mac80211/rtl8189ftv_crypto.c/.h`，16 项 CAM（bitmap+mutex）与 `CAM_CMD(0x670)` / `CAM_WRITE(0x674)` / `SECURITY_CFG(0x680)` 操作；`set_key` 支持 CCMP/WEP40/WEP104/TKIP（按 8 dword j=7..0 写入并轮询 bit31，组密钥设置 BIT6，AP 组密钥 MAC 使用本机 MAC）；`CR` bit9 使能安全引擎；TX descriptor 填写 `SEC_TYPE[23:22]`，AP 组播/广播带组密钥时置 `EN_DESC_ID[21]` 且 MACID 指向 `hw_key_idx`；RX status `security && !swdec` 上报 `RX_FLAG_DECRYPTED`。钥匙 flags：`GENERATE_IV`，CCMP 加 `SW_MGMT_TX`，TKIP 加 `GENERATE_MMIC`。
+- 硬件加密：新增 `wifi/mac80211/rtl8189ftv_crypto.c/.h`，16 项 CAM（bitmap+mutex）与 `CAM_CMD(0x670)` / `CAM_WRITE(0x674)` / `SECURITY_CFG(0x680)` 操作；`set_key` 支持 CCMP/WEP40/WEP104/TKIP（按 8 dword j=7..0 写入并轮询 bit31，组密钥设置 BIT6，AP 组密钥 MAC 使用本机 MAC）；`CR` bit9 使能安全引擎；TX descriptor 填写 `SEC_TYPE[23:22]`，AP 组播/广播带组密钥时置 `EN_DESC_ID[21]` 且 MACID 指向 `hw_key_idx`；RX status `security && !swdec` 上报 `RX_FLAG_DECRYPTED`。钥匙 flags：`GENERATE_IV`，CCMP 加 `SW_MGMT_TX`，TKIP 加 `GENERATE_MMIC`。BIP 管理密钥（keyidx 4/5）与 CCMP-256/GCMP/GCMP-256 返回 `-EOPNOTSUPP` 交给 mac80211 软件处理（H5 CE 加速）。
 - 生命周期：SDIO probe/remove 中增加 crypto init/cleanup；AP 运行中直接卸载模块路径已验证。
 
 **实板验证（OpenWrt 25.12.7 / Linux 6.12.122；主机内置 `wlp0s20f3`，外置 USB 网卡连接保持不变；信道 13、HT20）**
@@ -373,7 +373,7 @@
 **已知限制与遗留**
 
 - 受可用硬件限制（主机只使用内置网卡，不能改动外置 USB 网卡连接），多客户端（≥2）并发未实机验证；驱动按 15 个客户端 MACID 实现，留待 M7 在多客户端条件下验证。
-- CCMP 已实机验证；TKIP/WEP CAM 路径按同序列实现但未做空口实机验证；CCMP_256/GCMP 不支持（未 advertise）。
+- CCMP 已实机验证（WPA2、WPA3-SAE、OWE、`sae-compat`）；TKIP/WEP CAM 路径按同序列实现但未做空口实机验证；CCMP_256/GCMP/GCMP-256 已在驱动中 advertise 并由 mac80211 软件处理，实板验证了 AP 启动与软件密钥安装（主机 NetworkManager 不提供 GCMP/CCMP-256 客户端，未做空口关联吞吐测试）。
 - 未启用 AMPDU/AMSDU 与硬件 TX report，吞吐仍受单帧、无线环境与乐观 ACK 完成上报限制。
 - 客户端主机开启 Wi-Fi 省电时广播/ARP 首个包可能出现约 50–600 ms 延迟（DTIM 唤醒）；AP 功能测试需关闭客户端省电并在报告中记录。
 - 未实现 AP 多客户端隔离/多 BSSID/AP VLAN/WDS，后续按需求评估。
