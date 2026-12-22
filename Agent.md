@@ -44,7 +44,7 @@
 板级硬件事实：
 
 - SDIO 设备挂在 `&mmc1`（控制器 `1c10000.mmc`），4-bit，`non-removable`，子节点 `wifi@1`（function 1）。
-- 板上实际枚举路径为 `/sys/bus/sdio/devices/mmc0:0001:1`（Linux host 编号，DT 节点 `mmc@1c10000/wifi@1`）。
+- 板上实际枚举路径为 `/sys/bus/sdio/devices/mmc0:0001:1`（Linux host 编号，DT 节点 `mmc@1c10000/wifi@1`）；注意 SD 卡控制器 `1c0f000.mmc` 与 Wi-Fi 的 `mmcN` 编号会在重启间互换，OpenWrt `radio0` 配置应使用 `option macaddr '12:01:36:7c:3a:04'` 而不是 `option path .../mmcN...`（见经验 34）。
 - SDIO ID：`0x024c:0xF179`，厂商驱动 `driver_data = RTL8188F`。
 - 实板芯片识别（必须在上电后读取）：`REG_SYS_CFG=0x10441523`，`type=normal`、`cut=B`、`vendor=SMIC`、`rf=1T1R`。未上电时读取可能得到误导值（如 `0x4415xxxx`/`cut=A` 或 `0`）。
 - 固件：优先加载仓库内 `firmware/rtl8189ftv_fw.bin`（Realtek v5.15.6 `array_mp_8188f_fw_nic`，20874 字节，header ver `0x000f`/subver `0x0002`，payload 20842 字节，SHA256 `ac0bb7ff18693b85ffbe7bdc03dde04595e9c0456f5f962b5f25a8d7580705ae`）。实板验证：`using firmware rtlwifi/rtl8189ftv_fw.bin (20874 bytes)`、`firmware header: sig=0x88f1 ver=0x000f subver=0x0002`、`firmware downloaded: 20842 bytes ... 120 ms`、`MCUFWDL=0x070505c6`。若文件不存在回退 `rtlwifi/rtl8188fufw.bin`（上游 v4.0）。板上需将 `firmware/rtl8189ftv_fw.bin` 放到 `/lib/firmware/rtlwifi/`。
@@ -285,7 +285,7 @@ rtl8189ftv-mac80211/
    - 对未聚合 `REQ_TX_STATUS` 单播帧通过 C2H `CCX_TX_RPT(0x03)` 按 12 位报告 ID 回传真实 ACK/失败；聚合数据帧标记 `TX_STAT_AMPDU`。M8 曾启用 A-MSDU/fast-xmit，M9 已关闭。
    - 测试报告见 `docs/m8-test-report.md`；剩余 backlog：省电、LED/电源管理、更多客户端长稳。
 10. **M9 AP 吞吐修复（已完成）**
-   - **HT40**：wiphy 声明 `IEEE80211_HT_CAP_SUP_WIDTH_20_40 | IEEE80211_HT_CAP_SGI_40`（不声明 CCK HT40）；PHY 的 40MHz 配置沿用 `rtl8189ftv_phy_config_channel()`；TX 按 `control.rates[0]` 的 `IEEE80211_TX_RC_40_MHZ_WIDTH` 置 `DATA_BW(dword5 bit5)`，20MHz HT 帧在 40MHz BSS 中置 `DATA_SC` 为主 20MHz 子信道；H2C `0x40` rate_id 用 40M 1SS=1 / 20M 1SS=3 并填 bandwidth 位。2.4GHz 强制 HT40 在拥挤信道会被邻近 AP 干扰，吞吐可能低于 HT20。
+   - **HT40**：wiphy 声明 `IEEE80211_HT_CAP_SUP_WIDTH_20_40 | IEEE80211_HT_CAP_SGI_40`（不声明 CCK HT40）；PHY 的 40MHz 配置沿用 `rtl8189ftv_phy_config_channel()`（RF 0x18 保留高校准位；spur/notch 校准与 TX 功率分组必须用**主信道**，RF 0x18 通道号最终用中心信道）；TX 按 `control.rates[0]` 的 `IEEE80211_TX_RC_40_MHZ_WIDTH` 置 `DATA_BW(dword5 bit5)`，20MHz HT 帧在 40MHz BSS 中置 `DATA_SC` 为主 20MHz 子信道；H2C `0x40` rate_id 用 40M 1SS=1 / 20M 1SS=3 并填 bandwidth 位。2.4GHz 强制 HT40 要求主/副 20MHz 同时空闲，拥挤环境会大幅降速并出现 TCP 0 速率（用 `iw survey dump` 检查副信道 busy；本环境实测 2427/2447 MHz 可达 80–86% busy，建议部署用 HT20）。2026-12-22 实测信道 6 HT40：UDP 双向 11–15 Mbps、TCP 11–16 Mbps、偶发 1 s 0 速率（OBSS 重传/TCP backoff）；HT20 13–22 Mbps 更稳。IQK 首次 `ops_start()` 执行（path-A TX/RX IQK，实板成功）。
    - 审阅补充：切回 20MHz 时恢复 `CCK0_SIDEBAND` / `DATA_SUBCHANNEL` / `RRSR_RSC`；rate_id、SGI 和 H2C bandwidth 按 station 自身 HT 能力（`SUP_WIDTH_20_40`）与当前宽度计算；HT 帧 RTS/CTS 同步设置 `RTS_SC`。
    - **速率控制**：使用 mac80211 `minstrel_ht`（不加 `HAS_RATE_CONTROL`），TX 描述符对单播数据置 `USE_DRIVER_RATE` 并按 `control.rates[0]` 填 `TX_RATE`/SGI/`RATE_ID[20:16]`；**禁止对单播数据设置 `DISABLE_FB`**（实测会导致 TX 页/OQT 回收周期性停顿，吞吐 <5 Mbps）。管理/组播/EAPOL/ARP 固定 1 Mbps + `USE_DRIVER_RATE`，但同样不要置 `DISABLE_FB`。
    - **SDIO TX**：`TX_BUF_SIZE=20480`，同 AC/同 MACID 最多 16 帧、15360 字节、8 字节对齐打包，首帧 `agg_num=k` 并重算 checksum；使用独立的 `WQ_HIGHPRI | WQ_MEM_RECLAIM` workqueue 处理 TX/RX/TX report；页/OQT 不足时在 worker 内 `usleep_range(50,100)` 轮询（不要用 `msecs_to_jiffies(2)`：HZ=100 时会变成 10 ms 停顿）。
@@ -436,10 +436,14 @@ insmod /tmp/rtl8189ftv.ko
 25. **HZ=100 的延迟陷阱**：OpenWrt 内核 `CONFIG_HZ=100`，`msecs_to_jiffies(2)` 实际是 10 ms；TX work/OQT 等待不要用毫秒级 delayed_work 重试，改为 worker 内 `usleep_range()` 轮询或立即重排。
 26. **A-MPDU 子帧没有 PHY status**：A-MPDU 中仅第一个 MPDU 的 RX descriptor 置 `phy_stats=1`，后续子帧 `phy_stats=0`（driver info 内容无效）。不要给缺失 PHY status 的帧填 `-95` 或任何默认值，必须置 `RX_FLAG_NO_SIGNAL_VAL`，否则 mac80211 会用它更新 station `last_signal`/EWMA，OpenWrt 页面会出现 -30 → -95 dBm 的假跳变。CCK RSSI 解析非法 `lna_idx` 也要标记无效。
 27. **快速重连时序**：重启 `wpa_supplicant` 快速重连时若等待过短，可能遇到对端认证/关联响应超时（重试即可成功）；稳定性测试使用 ≥4 秒间隔并确认 wpa_supplicant 进程与前一次 scan/连接已退出，避免把测试时序问题误判为驱动挂死。
-28. **SDIO RF 带宽寄存器与 USB 不同**：`PHY_RF6052SetBandwidth8188F` 对 SDIO 要求 RF `0x1B=0x00c6c`、40MHz RF `0x1C=0x00800`、20MHz `0x1C=0`；USB 对应值为 `0x01c6c`/`0x01000`，不能混用。另外 HT40 的 RF 通道/ spur 校准/功率分组使用中心信道（如主信道 6 + 上邻 40MHz 的中心信道为 8），不要用主信道覆盖 RF 0x18。
+28. **SDIO RF 带宽寄存器与 USB 不同**：`PHY_RF6052SetBandwidth8188F` 对 SDIO 要求 RF `0x1B=0x00c6c`、40MHz RF `0x1C=0x00800`、20MHz `0x1C=0`；USB 对应值为 `0x01c6c`/`0x01000`，不能混用。**RF 0x18（RF_CHNLBW/MODE_AG）必须读-改-写保留 bits14..12 的预校准值**：不能直接写 `center|BW`；vendor 初始化后为 `0x7c07`（bit15 为自清 LCK），本板读回 HT20 `0x7c06`、HT40（主 6/中心 8）`0x7408`。RF 0x18 最终通道号写**中心信道**，但 `phy_SpurCalibration_8188F` 和 TX 功率分组用**主信道**（vendor `phy_SwChnl8188F`/`rtl8xxxu` 均如此），此前误传中心信道会使信道 6 HT40 跳过 2440 MHz spur notch 并可能用错功率组。
 29. **Spur/notch C40 配置**：v5.15.6 的 `phy_SpurCalibration_8188F` 在 `do_notch` 时需按中心信道写 `C40[28:24]`（ch5/13=0xB、6=4、7=3、8=0xA、11=0x19、14=5）并置 `C40 BIT9=1`、`D2C BIT28=1`，同时清 `D40/D44/D4C` 中其他通道；非 notch 时必须清 `C40 BIT9=0`、`D2C BIT28=0`，不要保留常开 notch。
 30. **H2C 0x40 的 DISPT/DISRA**：mac80211 负责软件选速时要置 payload byte2（驱动 `cmd[3]`）`BIT6|BIT7`（DISPT+disRA）及 `BIT0` 40MHz；否则固件 RA/功率训练会与 mac80211 冲突。注意 `cmd[0]` 仍是 H2C command ID `0x40`，payload 从 `cmd[1]` 开始（vendor 约定）。
 31. **异步 SDIO RX 必须屏蔽 HIMR**：卡在 RX FIFO 未排空时会持续拉低 DAT1；若 IRQ 回调只 `queue_work` 而不屏蔽 `RX_REQUEST`，`ksdioirqd`（SCHED_FIFO）会反复进入回调并抢占 `rx_work`，实测可到 1.7 万次 IRQ/s，吞吐跌到 1 Mbps 以下。必须在回调里写 `HIMR` 低字节为 0 屏蔽 `RX_REQUEST`，`rx_work` 排空 FIFO 后再写回 `HIMR=RX_REQUEST`；`rx_stop`/cleanup 先 `cancel_work_sync()`、最后再写 `HIMR=0`，避免 worker 末尾恢复中断的竞态。
+32. **IQK 与 HT40 干扰排查**：已从 v5.15.6 `halrf_8188f.c` 移植 path-A TX/RX IQK，并在 `ops_start()` 首次启动时执行；本板结果 `candidate=0, tx 0x109→0x2, rx 0xf3→0x3`。HT40 强制模式若出现 0 速率，先用 `iw dev <if> survey dump` 对比主/副信道 busy：40MHz 需两个 20MHz 子信道同时空闲，邻近 HT40 BSS 会把副信道推到 80–86% busy（本环境 2427/2447 MHz），此时物理层可用空口极少，非驱动 bug；本环境实测 HT40 UDP 11–15 Mbps（0.5–2.8% 丢包）、TCP 11–16 Mbps 偶发 1 s 0 速率，而 HT20 TCP 13–22 Mbps 且 ping 5–15 ms，实际部署应优先 HT20。
+33. **不要在 8188F 上让固件 RA 接管 mac80211 数据速率**：曾临时清除 H2C 0x40 的 `DISPT|DISRA` 并去掉 `USE_DRIVER_RATE` 让固件 RA 选速；干扰下固件 RA 会退化到低 MCS/6 Mbps legacy（甚至与 40MHz `DATA_BW` 不匹配），HT20/HT40 吞吐反而下降，已回退。当前保持 mac80211 `minstrel_ht` + 描述符 `USE_DRIVER_RATE`/`TX_RATE`、H2C `DISPT|DISRA`；`DISABLE_FB` 仍保持 0。
+34. **OpenWrt mmc 编号不稳定与重复 radio**：H5 的 `1c10000.mmc`（SDIO Wi-Fi）与 `1c0f000.mmc`（SD 卡）在 Linux 下可能按 probe 顺序枚举成不同 `mmcN`；`/etc/config/wireless` 若写 `option path '.../mmc_host/mmcN/...'`，换一次启动就可能匹配失败，`S10boot` 的 `wifi config`（`/lib/wifi/mac80211.uc`）随后会按 `/etc/board.json` 再生成一个重复的 `radio1`，导致两个 radio 抢同一个 phy、AP 被反复 stop。应删除 `option path` 和重复 radio，改用稳定 `option macaddr '12:01:36:7c:3a:04'`（`find_phy`/`radio_exists` 都支持 macaddr 匹配）。
+35. **`debug=4` 的 printk 洪泛会触发看门狗**：`DEBUG_TX` 在 AP 启动/流量期间逐帧/逐批 `dev_info`，串口 console 阻塞会导致 CPU 卡死并看门狗重启；调试前先 `dmesg -n 1` 关闭 console 输出，或只用聚合计数器/kprobe，不要长时间开启逐帧日志。重载模块时通过有线 SSH 执行 `wifi down; rmmod; insmod /tmp/rtl8189ftv.ko; wifi up`，不要用会断开当前管理链路的 Wi-Fi SSH。
 
 ---
 

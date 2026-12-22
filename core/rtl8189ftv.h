@@ -113,6 +113,7 @@ struct rtl8189ftv_dev {
 	u8 chip_cut;
 	u8 chip_vendor;
 	bool mac_power_on;
+	bool iqk_done;
 	bool hw_registered;
 	bool irq_claimed;
 	bool rx_enabled;

@@ -94,6 +94,11 @@ static int rtl8189ftv_ops_start(struct ieee80211_hw *hw)
 			return ret;
 	}
 
+	if (!rtl->iqk_done) {
+		rtl8189ftv_phy_iq_calibrate(rtl);
+		rtl->iqk_done = true;
+	}
+
 	rtl8189ftv_rx_start(rtl);
 	rtl8189ftv_tx_start(rtl);
 	rtl8189ftv_survey_enable(rtl);

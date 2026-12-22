@@ -10,6 +10,14 @@
 >
 > 2026-12-22 SDIO RX 路径优化：`HISR` 与 `RX0_REQ_LEN` 改为单次 8 字节 CMD53 读取，`RX0_REQ_LEN` 改为单次 4 字节 CMD53 读取（不再依赖 CMD52 低字节为 0 的 workaround）；SDIO IRQ 在调度 `rx_work` 前屏蔽 `HIMR.RX_REQUEST`，worker 排空 RX FIFO 后再恢复，避免卡 DAT1 持续有效导致 `ksdioirqd` 忙等/中断风暴。实板验证 `mmc1` 为 50 MHz 4-bit high-speed（理论 200 Mbps），HT20 MCS7 链路下 UDP 约 29/25 Mbps（0% 丢包）、TCP 约 24/20–22 Mbps，OpenWrt 页面显示的 65/72 Mbps 是 802.11 PHY 速率而非 SDIO 速率；RX `drop=0`，`checkpatch` 通过。
 >
+> 2026-12-22 HT40 与稳定性修复：
+> - 修复 RF `0x18`（`RF_CHNLBW/MODE_AG`）写入：不能直接写 `center|BW` 覆盖 bits14..12 的预校准值，必须读-改-写保留高位；本板读回 HT20 为 `0x7c06`、HT40（主信道 6、中心 8）为 `0x7408`。RF `0x18` 的通道号最终写中心信道，但 vendor 的 spur/notch 校准与 TX 功率分组使用的是**主信道**（`phy_SwChnl8188F(current_channel)`，`rtl8xxxu` 同），此前误传中心信道会导致信道 6 HT40 跳过 2440 MHz spur notch。
+> - 移植 v5.15.6 的 8188F path-A TX/RX IQK，`ops_start()` 首次启动时执行并打印结果（本板 `candidate=0`，TX `0x109→0x2`，RX `0xf3→0x3`）。
+> - 验证过关闭 H2C `DISPT|DISRA` 改由固件 RA 选速：固件 RA 在干扰下会退化到低 MCS/6 Mbps legacy，HT20/HT40 吞吐反而下降；已保留 mac80211 `minstrel_ht` + `USE_DRIVER_RATE` 方案。
+> - 修复 OpenWrt 无线配置：本板 `1c10000.mmc` 与 `1c0f000.mmc` 的 `mmcN` 编号会随 probe 顺序互换，`/etc/config/wireless` 写死 `option path .../mmcN...` 会导致重启后找不到 radio 并自动生成重复 `radio1`。改用 `option macaddr '12:01:36:7c:3a:04'`（删除 `path` 和重复 `radio1`）后由 `find_phy`/`radio_exists` 稳定匹配。
+> - 最终实测（Orange Pi Zero Plus AP、`sae-compat`、信道 6）：HT40 UDP 板→主机约 15.4 Mbps、主机→板约 10.7 Mbps（丢包 0.5–2.8%），TCP 双向约 11–16 Mbps，仍偶发 1 s TCP 0 速率；这是 2.4 GHz 拥挤/OBSS 重传导致 TCP backoff，非驱动崩溃。`iw survey dump` 实测邻近 HT40 BSS 使 2427/2447 MHz 等副信道占用达 80–86% 时 HT40 会明显劣化（40 MHz 需主/副 20 MHz 同时空闲），本环境建议优先 HT20（TCP 约 13–22 Mbps、ping 约 5–15 ms）。
+> - 注意：`debug=4`（`DEBUG_TX`）在 AP 启动或流量期间会逐帧刷 printk，串口控制台阻塞可能触发看门狗重启；诊断前先 `dmesg -n 1` 或使用计数器。
+>
 > 后续所有实现与验证约定见 [Agent.md](./Agent.md)，详细计划见 [docs/implementation-plan.md](./docs/implementation-plan.md)。
 
 ---
@@ -353,7 +361,7 @@ ip link set wlan0 up
 iw dev wlan0 scan | head -50
 ```
 
-调试时可加载 `insmod /tmp/rtl8189ftv.ko debug=31`（bit0：RX 帧信息，bit1：中断/HISR/HIMR 信息，bit2：TX 描述符/队列/关联信息，bit3：TX report/C2H，bit4：survey/CLM 调试）；默认 `debug=0` 不输出逐帧日志。
+调试时可加载 `insmod /tmp/rtl8189ftv.ko debug=31`（bit0：RX 帧信息，bit1：中断/HISR/HIMR 信息，bit2：TX 描述符/队列/关联信息，bit3：TX report/C2H，bit4：survey/CLM 调试）；默认 `debug=0` 不输出逐帧日志。注意 `debug=4`（TX）会逐帧/逐批打印，AP 流量下可能阻塞串口并触发看门狗，先执行 `dmesg -n 1` 关闭 console 输出或仅短时间开启。
 
 基础功能验证建议：
 

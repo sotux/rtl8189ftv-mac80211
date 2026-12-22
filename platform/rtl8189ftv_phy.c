@@ -110,6 +110,32 @@
 #define RF6052_REG_RXG_MIX_SWBW		0x87
 #define RF6052_REG_GAIN_CCA		0xdf
 
+#define IQK_REG_FPGA0_IQK		0x0e28
+#define IQK_REG_TX_IQK_TONE_A		0x0e30
+#define IQK_REG_RX_IQK_TONE_A		0x0e34
+#define IQK_REG_TX_IQK_PI_A		0x0e38
+#define IQK_REG_RX_IQK_PI_A		0x0e3c
+#define IQK_REG_TX_IQK			0x0e40
+#define IQK_REG_RX_IQK			0x0e44
+#define IQK_REG_IQK_AGC_PTS		0x0e48
+#define IQK_REG_IQK_AGC_RSP		0x0e4c
+#define IQK_REG_TX_POWER_BEFORE_A	0x0e94
+#define IQK_REG_TX_POWER_AFTER_A	0x0e9c
+#define IQK_REG_RX_POWER_BEFORE_A2	0x0ea4
+#define IQK_REG_RX_POWER_AFTER_A2	0x0eac
+#define IQK_REG_OFDM0_TRX_PATH_EN	0x0c04
+#define IQK_REG_OFDM0_TR_MUX_PAR	0x0c08
+#define IQK_REG_FPGA0_XCD_RF_INT_SW	0x0874
+#define IQK_REG_OFDM0_XA_TX_IQ_IMB	0x0c80
+#define IQK_REG_OFDM0_XC_TX_AFE		0x0c94
+#define IQK_REG_OFDM0_ECCA_THRESH	0x0c4c
+#define IQK_REG_OFDM0_XA_RX_IQ_IMB	0x0c14
+#define IQK_REG_OFDM0_RX_IQ_EXT_ANTA	0x0ca0
+#define IQK_REG_OFDM0_AGC_RSSI_TABLE	0x0c78
+#define IQK_MASK_H3BYTES		0xffffff00
+#define IQK_DELAY_MS			25
+#define IQK_MAX_TOLERANCE		5
+
 #define RTL8189FTV_TX_POWER_INDEX_MAX	0x3f
 
 struct rtl8189ftv_reg32val {
@@ -408,6 +434,14 @@ static int rtl8189ftv_phy_update32(struct rtl8189ftv_dev *rtl, u32 addr,
 	return rtl8189ftv_sdio_write32(rtl, addr, val);
 }
 
+/* Realtek PHY helpers take the value aligned to the mask's LSB. */
+static void rtl8189ftv_phy_set32(struct rtl8189ftv_dev *rtl, u32 addr,
+				 u32 mask, u32 val)
+{
+	val = (val << __ffs(mask)) & mask;
+	rtl8189ftv_phy_update32(rtl, addr, mask, val);
+}
+
 static u32 rtl8189ftv_phy_rf_read(struct rtl8189ftv_dev *rtl, u8 reg)
 {
 	u32 hssia, val32, retval = 0;
@@ -671,6 +705,474 @@ static int rtl8189ftv_phy_set_tx_power(struct rtl8189ftv_dev *rtl,
 	return rtl8189ftv_sdio_write32(rtl, REG_TX_AGC_A_MCS15_MCS12, mcs);
 }
 
+struct rtl8189ftv_phy_iqk_state {
+	u32 adda_backup[16];
+	u8 mac8_backup[3];
+	u32 mac32_backup;
+	u32 bb_backup[9];
+	u32 lok_result;
+	bool pi_enabled;
+};
+
+static const u32 rtl8189ftv_phy_iqk_adda_regs[16] = {
+	0x085c, 0x0e6c, 0x0e70, 0x0e74,
+	0x0e78, 0x0e7c, 0x0e80, 0x0e84,
+	0x0e88, 0x0e8c, 0x0ed0, 0x0ed4,
+	0x0ed8, 0x0edc, 0x0ee0, 0x0eec,
+};
+
+static const u32 rtl8189ftv_phy_iqk_bb_regs[9] = {
+	0x0c04, 0x0c08, 0x0874, 0x0b68,
+	0x0b6c, 0x0870, 0x0860, 0x0864,
+	0x0800,
+};
+
+static u32 rtl8189ftv_phy_iqk_read_bb(struct rtl8189ftv_dev *rtl, u32 addr)
+{
+	u32 val = 0;
+
+	rtl8189ftv_phy_read32(rtl, addr, &val);
+	return val;
+}
+
+static void rtl8189ftv_phy_iqk_write_bb(struct rtl8189ftv_dev *rtl, u32 addr,
+					u32 val)
+{
+	rtl8189ftv_sdio_write32(rtl, addr, val);
+}
+
+static void rtl8189ftv_phy_iqk_set_bb(struct rtl8189ftv_dev *rtl, u32 addr,
+				      u32 mask, u32 val)
+{
+	rtl8189ftv_phy_set32(rtl, addr, mask, val);
+}
+
+static void rtl8189ftv_phy_iqk_write_rf(struct rtl8189ftv_dev *rtl, u8 reg,
+					u32 val)
+{
+	rtl8189ftv_phy_rf_write(rtl, reg, val);
+}
+
+static void rtl8189ftv_phy_iqk_set_rf(struct rtl8189ftv_dev *rtl, u8 reg,
+				      u32 mask, u32 val)
+{
+	u32 old = rtl8189ftv_phy_rf_read(rtl, reg);
+
+	val = (val << __ffs(mask)) & mask;
+	rtl8189ftv_phy_rf_write(rtl, reg, (old & ~mask) | val);
+}
+
+static u32 rtl8189ftv_phy_iqk_read_rf(struct rtl8189ftv_dev *rtl, u8 reg)
+{
+	return rtl8189ftv_phy_rf_read(rtl, reg);
+}
+
+static u8 rtl8189ftv_phy_iqk_path_a_tx(struct rtl8189ftv_dev *rtl,
+				       struct rtl8189ftv_phy_iqk_state *state)
+{
+	u32 reg_eac, reg_e94, reg_e9c;
+
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_FPGA0_IQK,
+				  IQK_MASK_H3BYTES, 0);
+	rtl8189ftv_phy_iqk_set_rf(rtl, 0xef, BIT(19), 1);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0x30, 0x20000);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0x31, 0x0000f);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0x32, 0x07ff7);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0xdf, 0x980);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0x56, 0x5102a);
+
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_FPGA0_IQK,
+				  IQK_MASK_H3BYTES, 0x808000);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_TX_IQK_TONE_A, 0x18008c1c);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_RX_IQK_TONE_A, 0x38008c1c);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_TX_IQK_PI_A, 0x821403ff);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_RX_IQK_PI_A, 0x28160000);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_IQK_AGC_RSP, 0x00462911);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_IQK_AGC_PTS, 0xf9000000);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_IQK_AGC_PTS, 0xf8000000);
+
+	msleep(IQK_DELAY_MS);
+
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_FPGA0_IQK,
+				  IQK_MASK_H3BYTES, 0);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0xdf, 0x180);
+	state->lok_result = rtl8189ftv_phy_iqk_read_rf(rtl, 0x8);
+
+	reg_eac = rtl8189ftv_phy_iqk_read_bb(rtl, IQK_REG_RX_POWER_AFTER_A2);
+	reg_e94 = rtl8189ftv_phy_iqk_read_bb(rtl, IQK_REG_TX_POWER_BEFORE_A);
+	reg_e9c = rtl8189ftv_phy_iqk_read_bb(rtl, IQK_REG_TX_POWER_AFTER_A);
+
+	if (!(reg_eac & BIT(28)) &&
+	    ((reg_e94 & 0x03ff0000) >> 16) != 0x142 &&
+	    ((reg_e9c & 0x03ff0000) >> 16) != 0x42)
+		return 1;
+
+	return 0;
+}
+
+static u8 rtl8189ftv_phy_iqk_path_a_rx(struct rtl8189ftv_dev *rtl,
+				       struct rtl8189ftv_phy_iqk_state *state)
+{
+	u32 reg_eac, reg_e94, reg_e9c, reg_ea4, tmp;
+	u8 result = 0;
+
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_FPGA0_IQK,
+				  IQK_MASK_H3BYTES, 0);
+	rtl8189ftv_phy_iqk_set_rf(rtl, 0xef, BIT(19), 1);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0x30, 0x30000);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0x31, 0x0000f);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0x32, 0xf1173);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0xdf, 0x980);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0x56, 0x5102a);
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_FPGA0_IQK,
+				  IQK_MASK_H3BYTES, 0x808000);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_TX_IQK, 0x01007c00);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_RX_IQK, 0x01004800);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_TX_IQK_TONE_A, 0x10008c1c);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_RX_IQK_TONE_A, 0x30008c1c);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_TX_IQK_PI_A, 0x82160fff);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_RX_IQK_PI_A, 0x28160000);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_IQK_AGC_RSP, 0x00462911);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_IQK_AGC_PTS, 0xf9000000);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_IQK_AGC_PTS, 0xf8000000);
+
+	msleep(IQK_DELAY_MS);
+
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_FPGA0_IQK,
+				  IQK_MASK_H3BYTES, 0);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0xdf, 0x180);
+
+	reg_eac = rtl8189ftv_phy_iqk_read_bb(rtl, IQK_REG_RX_POWER_AFTER_A2);
+	reg_e94 = rtl8189ftv_phy_iqk_read_bb(rtl, IQK_REG_TX_POWER_BEFORE_A);
+	reg_e9c = rtl8189ftv_phy_iqk_read_bb(rtl, IQK_REG_TX_POWER_AFTER_A);
+
+	if (!(reg_eac & BIT(28)) &&
+	    ((reg_e94 & 0x03ff0000) >> 16) != 0x142 &&
+	    ((reg_e9c & 0x03ff0000) >> 16) != 0x42)
+		result |= 0x01;
+	else
+		return result;
+
+	tmp = 0x80007c00 | (reg_e94 & 0x03ff0000) |
+	      ((reg_e9c & 0x03ff0000) >> 16);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_TX_IQK, tmp);
+
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_FPGA0_IQK,
+				  IQK_MASK_H3BYTES, 0);
+	rtl8189ftv_phy_iqk_set_rf(rtl, 0xef, BIT(19), 1);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0x30, 0x30000);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0x31, 0x0000f);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0x32, 0xf7ff2);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0xdf, 0x980);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0x56, 0x51000);
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_FPGA0_IQK,
+				  IQK_MASK_H3BYTES, 0x808000);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_RX_IQK, 0x01004800);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_TX_IQK_TONE_A, 0x30008c1c);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_RX_IQK_TONE_A, 0x10008c1c);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_TX_IQK_PI_A, 0x82160000);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_RX_IQK_PI_A, 0x281613ff);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_IQK_AGC_RSP, 0x0046a911);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_IQK_AGC_PTS, 0xf9000000);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_IQK_AGC_PTS, 0xf8000000);
+
+	msleep(IQK_DELAY_MS);
+
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_FPGA0_IQK,
+				  IQK_MASK_H3BYTES, 0);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0xdf, 0x180);
+	rtl8189ftv_phy_iqk_write_rf(rtl, 0x8, state->lok_result);
+
+	reg_eac = rtl8189ftv_phy_iqk_read_bb(rtl, IQK_REG_RX_POWER_AFTER_A2);
+	reg_ea4 = rtl8189ftv_phy_iqk_read_bb(rtl, IQK_REG_RX_POWER_BEFORE_A2);
+
+	if (!(reg_eac & BIT(27)) &&
+	    ((reg_ea4 & 0x03ff0000) >> 16) != 0x132 &&
+	    ((reg_eac & 0x03ff0000) >> 16) != 0x36)
+		result |= 0x02;
+
+	return result;
+}
+
+static bool
+rtl8189ftv_phy_iqk_similarity_compare(s32 result[][8], u8 c1, u8 c2)
+{
+	u32 i, j, diff, similarity = 0;
+	u8 final_candidate[2] = { 0xff, 0xff };
+	s32 tmp1, tmp2;
+	bool similar = true;
+
+	for (i = 0; i < 8; i++) {
+		if (i == 1 || i == 3 || i == 5 || i == 7) {
+			tmp1 = (result[c1][i] & 0x200) ?
+			       (s32)(result[c1][i] | 0xfffffc00) :
+			       result[c1][i];
+			tmp2 = (result[c2][i] & 0x200) ?
+			       (s32)(result[c2][i] | 0xfffffc00) :
+			       result[c2][i];
+		} else {
+			tmp1 = result[c1][i];
+			tmp2 = result[c2][i];
+		}
+
+		diff = (tmp1 > tmp2) ? (tmp1 - tmp2) : (tmp2 - tmp1);
+		if (diff > IQK_MAX_TOLERANCE) {
+			if ((i == 2 || i == 6) && !similarity) {
+				if (result[c1][i] + result[c1][i + 1] == 0)
+					final_candidate[i / 4] = c2;
+				else if (result[c2][i] + result[c2][i + 1] == 0)
+					final_candidate[i / 4] = c1;
+				else
+					similarity |= BIT(i);
+			} else {
+				similarity |= BIT(i);
+			}
+		}
+	}
+
+	if (similarity == 0) {
+		for (i = 0; i < 2; i++) {
+			if (final_candidate[i] != 0xff) {
+				for (j = i * 4; j < (i + 1) * 4 - 2; j++)
+					result[3][j] = result[final_candidate[i]][j];
+				similar = false;
+			}
+		}
+		return similar;
+	}
+
+	if (!(similarity & 0x03)) {
+		for (i = 0; i < 2; i++)
+			result[3][i] = result[c1][i];
+	}
+	if (!(similarity & 0x0c)) {
+		for (i = 2; i < 4; i++)
+			result[3][i] = result[c1][i];
+	}
+
+	return false;
+}
+
+static void
+rtl8189ftv_phy_iqk_path_a_fill_matrix(struct rtl8189ftv_dev *rtl,
+				      bool ok, s32 result[][8],
+				      u8 candidate, bool tx_only)
+{
+	u32 oldval_0, x, y, reg;
+	s32 tx0_a, tx0_c;
+
+	if (candidate == 0xff || !ok)
+		return;
+
+	oldval_0 = (rtl8189ftv_phy_iqk_read_bb(rtl,
+					       IQK_REG_OFDM0_XA_TX_IQ_IMB) >>
+		    22) & 0x3ff;
+	x = result[candidate][0];
+	if (x & 0x200)
+		x |= 0xfffffc00;
+	tx0_a = (x * oldval_0) >> 8;
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_OFDM0_XA_TX_IQ_IMB, 0x3ff,
+				  tx0_a);
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_OFDM0_ECCA_THRESH, BIT(31),
+				  (x * oldval_0 >> 7) & 1);
+
+	y = result[candidate][1];
+	if (y & 0x200)
+		y |= 0xfffffc00;
+	tx0_c = (y * oldval_0) >> 8;
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_OFDM0_XC_TX_AFE,
+				  0xf0000000, (tx0_c & 0x3c0) >> 6);
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_OFDM0_XA_TX_IQ_IMB,
+				  0x003f0000, tx0_c & 0x3f);
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_OFDM0_ECCA_THRESH, BIT(29),
+				  (y * oldval_0 >> 7) & 1);
+
+	if (tx_only)
+		return;
+
+	reg = result[candidate][2];
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_OFDM0_XA_RX_IQ_IMB, 0x3ff,
+				  reg);
+	reg = result[candidate][3] & 0x3f;
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_OFDM0_XA_RX_IQ_IMB, 0xfc00,
+				  reg);
+	reg = (result[candidate][3] >> 6) & 0xf;
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_OFDM0_RX_IQ_EXT_ANTA,
+				  0xf0000000, reg);
+}
+
+static void
+rtl8189ftv_phy_iqk_pass(struct rtl8189ftv_dev *rtl,
+			struct rtl8189ftv_phy_iqk_state *state,
+			s32 result[][8], u32 pass)
+{
+	u32 tmp_c50 = rtl8189ftv_phy_iqk_read_bb(rtl, 0x0c50) & 0xff;
+	u8 rx_ok;
+	int i, retry;
+
+	if (pass == 0) {
+		static const u32 mac8_regs[3] = { 0x0522, 0x0550, 0x0551 };
+
+		for (i = 0; i < ARRAY_SIZE(state->adda_backup); i++)
+			state->adda_backup[i] =
+				rtl8189ftv_phy_iqk_read_bb(rtl,
+							   rtl8189ftv_phy_iqk_adda_regs[i]);
+		for (i = 0; i < 3; i++)
+			rtl8189ftv_sdio_read8(rtl, mac8_regs[i],
+					      &state->mac8_backup[i]);
+		state->mac32_backup = 0;
+		rtl8189ftv_sdio_read32(rtl, 0x0040,
+				       &state->mac32_backup);
+		for (i = 0; i < ARRAY_SIZE(state->bb_backup); i++)
+			state->bb_backup[i] =
+				rtl8189ftv_phy_iqk_read_bb(rtl,
+							   rtl8189ftv_phy_iqk_bb_regs[i]);
+		state->pi_enabled =
+			rtl8189ftv_phy_iqk_read_bb(rtl,
+						   REG_FPGA0_XA_HSSI_PARM1) &
+			BIT(8);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(rtl8189ftv_phy_iqk_adda_regs); i++)
+		rtl8189ftv_phy_iqk_write_bb(rtl,
+					    rtl8189ftv_phy_iqk_adda_regs[i],
+					    0x03c00014);
+
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_OFDM0_TRX_PATH_EN,
+				    0x03a05600);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_OFDM0_TR_MUX_PAR,
+				    0x000800e4);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_FPGA0_XCD_RF_INT_SW,
+				    0x25204000);
+	rtl8189ftv_phy_iqk_set_bb(rtl, 0x0520, 0x00ff0000, 0xff);
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_FPGA0_IQK,
+				  IQK_MASK_H3BYTES, 0x808000);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_TX_IQK, 0x01007c00);
+	rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_RX_IQK, 0x01004800);
+
+	for (retry = 0; retry < 2; retry++) {
+		if (rtl8189ftv_phy_iqk_path_a_tx(rtl, state)) {
+			rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_FPGA0_IQK,
+						  IQK_MASK_H3BYTES, 0);
+			state->lok_result =
+				rtl8189ftv_phy_iqk_read_rf(rtl, 0x8);
+			result[pass][0] =
+				(rtl8189ftv_phy_iqk_read_bb(rtl,
+							    IQK_REG_TX_POWER_BEFORE_A) &
+				 0x03ff0000) >> 16;
+			result[pass][1] =
+				(rtl8189ftv_phy_iqk_read_bb(rtl,
+							    IQK_REG_TX_POWER_AFTER_A) &
+				 0x03ff0000) >> 16;
+			break;
+		}
+	}
+
+	for (retry = 0; retry < 2; retry++) {
+		rx_ok = rtl8189ftv_phy_iqk_path_a_rx(rtl, state);
+		if (rx_ok == 0x03) {
+			result[pass][2] =
+				(rtl8189ftv_phy_iqk_read_bb(rtl,
+							    IQK_REG_RX_POWER_BEFORE_A2) &
+				 0x03ff0000) >> 16;
+			result[pass][3] =
+				(rtl8189ftv_phy_iqk_read_bb(rtl,
+							    IQK_REG_RX_POWER_AFTER_A2) &
+				 0x03ff0000) >> 16;
+			break;
+		}
+	}
+
+	rtl8189ftv_phy_iqk_set_bb(rtl, IQK_REG_FPGA0_IQK,
+				  IQK_MASK_H3BYTES, 0);
+
+	if (pass != 0) {
+		if (!state->pi_enabled) {
+			rtl8189ftv_phy_iqk_write_bb(rtl,
+						    REG_FPGA0_XA_HSSI_PARM1,
+						    0x01000000);
+			rtl8189ftv_phy_iqk_write_bb(rtl, 0x0828, 0x01000000);
+		}
+		for (i = 0; i < ARRAY_SIZE(rtl8189ftv_phy_iqk_adda_regs); i++)
+			rtl8189ftv_phy_iqk_write_bb(rtl,
+						    rtl8189ftv_phy_iqk_adda_regs[i],
+						    state->adda_backup[i]);
+		for (i = 0; i < 3; i++)
+			rtl8189ftv_sdio_write8(rtl,
+					       (i == 0) ? 0x0522 :
+					       (i == 1) ? 0x0550 : 0x0551,
+					       state->mac8_backup[i]);
+		rtl8189ftv_phy_iqk_write_bb(rtl, 0x0040, state->mac32_backup);
+		for (i = 0; i < ARRAY_SIZE(rtl8189ftv_phy_iqk_bb_regs); i++)
+			rtl8189ftv_phy_iqk_write_bb(rtl,
+						    rtl8189ftv_phy_iqk_bb_regs[i],
+						    state->bb_backup[i]);
+		rtl8189ftv_phy_iqk_set_bb(rtl, 0x0c50, 0xff, 0x50);
+		rtl8189ftv_phy_iqk_set_bb(rtl, 0x0c50, 0xff, tmp_c50);
+		rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_TX_IQK_TONE_A,
+					    0x01008c00);
+		rtl8189ftv_phy_iqk_write_bb(rtl, IQK_REG_RX_IQK_TONE_A,
+					    0x01008c00);
+	}
+}
+
+void rtl8189ftv_phy_iq_calibrate(struct rtl8189ftv_dev *rtl)
+{
+	s32 result[4][8] = {};
+	struct rtl8189ftv_phy_iqk_state state = {};
+	u8 candidate = 0xff;
+	u32 reg_tmp = 0;
+	bool patha_ok = false;
+	int i, j;
+
+	for (i = 0; i < 3; i++) {
+		rtl8189ftv_phy_iqk_pass(rtl, &state, result, i);
+		if (i == 1) {
+			if (rtl8189ftv_phy_iqk_similarity_compare(result, 0, 1)) {
+				candidate = 0;
+				break;
+			}
+		}
+		if (i == 2) {
+			if (rtl8189ftv_phy_iqk_similarity_compare(result, 0, 2)) {
+				candidate = 0;
+				break;
+			}
+			if (rtl8189ftv_phy_iqk_similarity_compare(result, 1, 2)) {
+				candidate = 1;
+			} else {
+				for (j = 0; j < 8; j++)
+					reg_tmp += result[3][j];
+				candidate = reg_tmp ? 3 : 0xff;
+			}
+		}
+	}
+
+	if (candidate != 0xff) {
+		patha_ok = true;
+		if (result[candidate][0] != 0)
+			rtl8189ftv_phy_iqk_path_a_fill_matrix(rtl, patha_ok,
+							      result,
+							      candidate,
+							      result[candidate][2] == 0);
+		dev_info(rtl->dev,
+			 "IQK: candidate=%u tx_before=0x%x tx_after=0x%x rx_before=0x%x rx_after=0x%x\n",
+			 candidate, result[candidate][0], result[candidate][1],
+			 result[candidate][2], result[candidate][3]);
+	} else {
+		dev_warn(rtl->dev, "IQK failed, using default calibration\n");
+	}
+
+	if (rtl8189ftv_debug & RTL8189FTV_DEBUG_TX)
+		dev_info(rtl->dev,
+			 "IQK regs: c80=0x%08x c94=0x%08x c14=0x%08x ca0=0x%08x c4c=0x%08x\n",
+			 rtl8189ftv_phy_iqk_read_bb(rtl, IQK_REG_OFDM0_XA_TX_IQ_IMB),
+			 rtl8189ftv_phy_iqk_read_bb(rtl, IQK_REG_OFDM0_XC_TX_AFE),
+			 rtl8189ftv_phy_iqk_read_bb(rtl, IQK_REG_OFDM0_XA_RX_IQ_IMB),
+			 rtl8189ftv_phy_iqk_read_bb(rtl, IQK_REG_OFDM0_RX_IQ_EXT_ANTA),
+			 rtl8189ftv_phy_iqk_read_bb(rtl, IQK_REG_OFDM0_ECCA_THRESH));
+}
+
 static void rtl8189ftv_phy_spur_calibration(struct rtl8189ftv_dev *rtl,
 					    u8 channel)
 {
@@ -838,12 +1340,13 @@ int rtl8189ftv_phy_config_channel(struct rtl8189ftv_dev *rtl, u8 channel,
 
 	val32 = rtl8189ftv_phy_rf_read(rtl, RF6052_REG_MODE_AG);
 	val32 &= ~MODE_AG_CHANNEL_MASK;
-	val32 |= center;
+	val32 |= primary;
 	ret = rtl8189ftv_phy_rf_write(rtl, RF6052_REG_MODE_AG, val32);
 	if (ret)
 		return ret;
 
-	rtl8189ftv_phy_spur_calibration(rtl, center);
+	/* Vendor calibrates spurs relative to the primary channel LO. */
+	rtl8189ftv_phy_spur_calibration(rtl, primary);
 
 	ret = rtl8189ftv_phy_update32(rtl, REG_FPGA0_RF_MODE,
 				      FPGA_RF_MODE,
@@ -919,7 +1422,9 @@ int rtl8189ftv_phy_config_channel(struct rtl8189ftv_dev *rtl, u8 channel,
 	if (ret)
 		return ret;
 
-	val32 = center;
+	val32 = rtl8189ftv_phy_rf_read(rtl, RF6052_REG_MODE_AG);
+	val32 &= ~(MODE_AG_CHANNEL_MASK | MODE_AG_BW_20MHZ_8723B);
+	val32 |= center;
 	val32 |= ht40 ? MODE_AG_BW_40MHZ_8723B : MODE_AG_BW_20MHZ_8723B;
 	ret = rtl8189ftv_phy_rf_write(rtl, RF6052_REG_MODE_AG, val32);
 	if (ret)
@@ -943,7 +1448,7 @@ int rtl8189ftv_phy_config_channel(struct rtl8189ftv_dev *rtl, u8 channel,
 	if (ret)
 		return ret;
 
-	ret = rtl8189ftv_phy_set_tx_power(rtl, center, ht40);
+	ret = rtl8189ftv_phy_set_tx_power(rtl, primary, ht40);
 	if (ret)
 		return ret;
 
