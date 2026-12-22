@@ -100,7 +100,7 @@ static void rtl8189ftv_rx_store_le32(void *data, u32 val)
 	p[3] = (val >> 24) & 0xff;
 }
 
-static s8 rtl8189ftv_rx_cck_rssi(u8 cck_agc_rpt)
+static bool rtl8189ftv_rx_cck_rssi(u8 cck_agc_rpt, s8 *rssi)
 {
 	u8 lna_idx = (cck_agc_rpt >> 5) & 0x7;
 	u8 vga_idx = cck_agc_rpt & 0x1f;
@@ -120,11 +120,11 @@ static s8 rtl8189ftv_rx_cck_rssi(u8 cck_agc_rpt)
 		rx_pwr = -44 + 2 * (19 - vga_idx);
 		break;
 	default:
-		rx_pwr = -95;
-		break;
+		return false;
 	}
 
-	return clamp_t(int, rx_pwr, -128, 127);
+	*rssi = clamp_t(int, rx_pwr, -128, 127);
+	return true;
 }
 
 static void rtl8189ftv_rx_parse_desc(const u8 *p,
@@ -206,14 +206,29 @@ static void rtl8189ftv_rx_submit_frame(struct rtl8189ftv_dev *rtl,
 		return;
 	}
 
-	status->signal = -95;
+	/*
+	 * Only the first MPDU of an A-MPDU carries PHY status; later subframes
+	 * have phy_stats cleared and must not overwrite the station signal.
+	 */
 	if (desc->phy_stats && desc->drvinfo_sz >= 28) {
+		s8 rssi;
+		bool valid;
+
 		if (drv_info[27] & BIT(1))
 			status->enc_flags |= RX_ENC_FLAG_SHORT_GI;
-		if (desc->rxmcs < 4)
-			status->signal = rtl8189ftv_rx_cck_rssi(drv_info[5]);
+
+		if (desc->rxmcs < 4) {
+			valid = rtl8189ftv_rx_cck_rssi(drv_info[5], &rssi);
+		} else {
+			rssi = (drv_info[4] >> 1) - 110;
+			valid = true;
+		}
+		if (valid)
+			status->signal = rssi;
 		else
-			status->signal = (drv_info[4] >> 1) - 110;
+			status->flag |= RX_FLAG_NO_SIGNAL_VAL;
+	} else {
+		status->flag |= RX_FLAG_NO_SIGNAL_VAL;
 	}
 
 	status->mactime = desc->tsfl;
@@ -236,8 +251,10 @@ static void rtl8189ftv_rx_submit_frame(struct rtl8189ftv_dev *rtl,
 	rtl->rx_packets++;
 	if (rtl8189ftv_debug & RTL8189FTV_DEBUG_RX)
 		dev_info(rtl->dev,
-			 "rx frame len=%u rate=0x%02x bw=%u signal=%d\n",
-			 pkt_len, desc->rxmcs, desc->bw, status->signal);
+			 "rx frame len=%u rate=0x%02x bw=%u signal=%d%s\n",
+			 pkt_len, desc->rxmcs, desc->bw, status->signal,
+			 (status->flag & RX_FLAG_NO_SIGNAL_VAL) ?
+			 " (no phy status)" : "");
 
 	ieee80211_rx_irqsafe(rtl->hw, skb);
 }

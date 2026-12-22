@@ -426,7 +426,8 @@ insmod /tmp/rtl8189ftv.ko
 23. **RX0_REQ_LEN 低字节为 0**：8188F SDIO 本地寄存器 0x1c 用 CMD52 读 2 字节时，若返回值的低字节为 0，必须再读 1 字节并相加（厂商 `CMD52_ACCESS_HISR_RX_REQ_LEN` 特殊处理）；否则 RX 请求被截断，后续描述符错位，表现为大量 `rx invalid` / `invalid packet`。
 24. **HISR/RX0_REQ_LEN 只能用 CMD52**：8188F 的本地 0x18/0x1c 寄存器不要用 CMD53 读写（实测 CMD53 读 HISR 会拿到错误状态并导致中断无法清除、RX overflow 激增）；TX 页状态 0x20 等 4 字节对齐寄存器可用 CMD53。
 25. **HZ=100 的延迟陷阱**：OpenWrt 内核 `CONFIG_HZ=100`，`msecs_to_jiffies(2)` 实际是 10 ms；TX work/OQT 等待不要用毫秒级 delayed_work 重试，改为 worker 内 `usleep_range()` 轮询或立即重排。
-26. **快速重连时序**：重启 `wpa_supplicant` 快速重连时若等待过短，可能遇到对端认证/关联响应超时（重试即可成功）；稳定性测试使用 ≥4 秒间隔并确认 wpa_supplicant 进程与前一次 scan/连接已退出，避免把测试时序问题误判为驱动挂死。
+26. **A-MPDU 子帧没有 PHY status**：A-MPDU 中仅第一个 MPDU 的 RX descriptor 置 `phy_stats=1`，后续子帧 `phy_stats=0`（driver info 内容无效）。不要给缺失 PHY status 的帧填 `-95` 或任何默认值，必须置 `RX_FLAG_NO_SIGNAL_VAL`，否则 mac80211 会用它更新 station `last_signal`/EWMA，OpenWrt 页面会出现 -30 → -95 dBm 的假跳变。CCK RSSI 解析非法 `lna_idx` 也要标记无效。
+27. **快速重连时序**：重启 `wpa_supplicant` 快速重连时若等待过短，可能遇到对端认证/关联响应超时（重试即可成功）；稳定性测试使用 ≥4 秒间隔并确认 wpa_supplicant 进程与前一次 scan/连接已退出，避免把测试时序问题误判为驱动挂死。
 
 ---
 

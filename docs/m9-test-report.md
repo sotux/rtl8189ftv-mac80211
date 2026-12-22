@@ -71,3 +71,23 @@ AP：OpenWrt `hostapd`，SSID `Orange_Pi`，WPA2-CCMP，信道 11，HT20；客�
 - 硬件在 A-MPDU 聚合时只按批次上报少量 CCX TX report，聚合数据帧仍以 `TX_STAT_AMPDU` 乐观完成。
 - 高突发下 RX FIFO 仍可能出现极少量 overflow 计数；常规 TCP/UDP 测试已无 RX 丢帧。
 - 尚未实现 AP/STA 省电、LED/电源管理及更多客户端长稳。
+
+## 6. 后续修复：信号显示从 -30 dBm 跳到 -95 dBm
+
+现象：AP 模式下 OpenWrt 无线状态页面（`iw station dump` 的 `signal`/`signal avg`）在高吞吐或速率切换时偶尔/频繁显示 `-95 dBm`，同时吞吐与连接均正常。
+
+根因：
+
+- 8188F 在 A-MPDU 中只有**第一个 MPDU**的 RX descriptor 带 `phy_stats=1` 与有效 driver info；后续子帧 `phy_stats=0`，其 driver info 区域为无效数据。
+- 驱动原实现先无条件 `status->signal = -95`，仅在 `phy_stats && drvinfo_sz >= 28` 时覆盖。mac80211 默认会把每帧的 `status->signal` 写入 station 的 `last_signal` 并更新 EWMA 平均值（除非置 `RX_FLAG_NO_SIGNAL_VAL`），因此 A-MPDU 后续子帧或缺少 PHY status 的帧会把 station 信号瞬间拉低到 -95 dBm；速率切换/聚合变化时更明显。
+- CCK RSSI 解析对未知 `lna_idx` 也返回 -95 dBm，而不是标记为无效。
+
+修复：
+
+- `rtl8189ftv_rx_submit_frame()` 不再使用 -95 作为默认值；只有 `phy_stats=1 && drvinfo_sz >= 28` 且 CCK 解析有效时才填写 `status->signal`，否则置 `RX_FLAG_NO_SIGNAL_VAL`，让 mac80211 保留上一次有效信号。
+- `rtl8189ftv_rx_cck_rssi()` 改为返回 bool（有效/无效），非法 `lna_idx` 不再产生虚假 -95 dBm。
+
+验证：
+
+- 修复前对 AP 做主机→板卡 TCP 测试时，`station dump` 120 次采样中有 90 次为 `-95 dBm`（日志确认均为 `phys=0` 的 A-MPDU 子帧）。
+- 修复后同样流量下连续 10 次采样 `signal` 为 -27 ~ -35 dBm、`signal avg` 为 -28 ~ -32 dBm，无 -95 dBm 跳变；吞吐保持约 20.3–23.7 Mbps。
