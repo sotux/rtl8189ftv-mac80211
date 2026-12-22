@@ -325,7 +325,7 @@ int rtl8189ftv_mac_init_tx(struct rtl8189ftv_dev *rtl)
 	if (ret)
 		return ret;
 	ret = rtl8189ftv_sdio_write16(rtl, RTL8189FTV_REG_RETRY_LIMIT,
-				      0x0303);
+				      0x0707);
 	if (ret)
 		return ret;
 

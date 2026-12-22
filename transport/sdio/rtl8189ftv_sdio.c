@@ -648,10 +648,18 @@ static int rtl8189ftv_probe(struct sdio_func *func,
 		goto err_rx_cleanup;
 	}
 
+	rtl->wq = alloc_workqueue(RTL8189FTV_DRV_NAME,
+				   WQ_HIGHPRI | WQ_MEM_RECLAIM, 0);
+	if (!rtl->wq) {
+		ret = -ENOMEM;
+		dev_err(&func->dev, "workqueue allocation failed\n");
+		goto err_tx_cleanup;
+	}
+
 	ret = rtl8189ftv_crypto_init(rtl);
 	if (ret) {
 		dev_err(&func->dev, "crypto init failed: %d\n", ret);
-		goto err_tx_cleanup;
+		goto err_wq_cleanup;
 	}
 
 	ret = rtl8189ftv_wifi_register(rtl);
@@ -668,6 +676,9 @@ static int rtl8189ftv_probe(struct sdio_func *func,
 
 err_crypto_cleanup:
 	rtl8189ftv_crypto_cleanup(rtl);
+err_wq_cleanup:
+	destroy_workqueue(rtl->wq);
+	rtl->wq = NULL;
 err_tx_cleanup:
 	rtl8189ftv_tx_cleanup(rtl);
 err_rx_cleanup:
@@ -701,6 +712,8 @@ static void rtl8189ftv_remove(struct sdio_func *func)
 		rtl8189ftv_crypto_cleanup(rtl);
 		rtl8189ftv_tx_cleanup(rtl);
 		rtl8189ftv_rx_cleanup(rtl);
+		destroy_workqueue(rtl->wq);
+		rtl->wq = NULL;
 		rtl8189ftv_power_off(rtl);
 
 		sdio_set_drvdata(func, NULL);

@@ -2,7 +2,7 @@
 
 本文档规划 RTL8189FTV（RTL8188F SDIO）原生 `mac80211` 驱动的实现路线。背景、硬件参数、构建环境和硬性约束见 [README.md](../README.md) 与 [Agent.md](../Agent.md)。
 
-当前状态：**M0–M8 全部完成并验证**（构建骨架、SDIO 寄存器/芯片识别、上电与固件下载、eFuse 与 MAC/BB/RF/信道、mac80211 注册、RX/扫描、TX/STA、AP 与硬件 CAM 加密、稳定性/性能与清理、AMPDU/AMSDU 与硬件 TX report）——后续剩余优化项为省电、LED/电源管理及更多客户端长稳。
+当前状态：**M0–M9 全部完成并验证**（构建骨架、SDIO 寄存器/芯片识别、上电与固件下载、eFuse 与 MAC/BB/RF/信道、mac80211 注册、RX/扫描、TX/STA、AP 与硬件 CAM 加密、稳定性/性能与清理、AMPDU 与硬件 TX report、AP 吞吐修复）——后续剩余优化项为省电、LED/电源管理及更多客户端长稳。
 
 ---
 
@@ -436,6 +436,20 @@
    - 硬件在 A-MPDU 聚合时只按批次上报少量报告，聚合数据帧仍乐观完成（但标记 `TX_STAT_AMPDU`）；逐帧真实状态仅用于未聚合的 `REQ_TX_STATUS` 帧。
    - 启动/扫描阶段偶发 RX FIFO overflow 日志仍为后续 RX 调度优化项。
 
+### M9：AP 吞吐修复（已完成）
+
+**目标**：定位并修复 AP 模式下 iperf3 双向吞吐极差（板→主机约 1 Mbps、主机→板约 4–7 Mbps、大量重传与 RX 丢帧）的问题。
+
+**根因与修复**（完整记录见 [m9-test-report.md](./m9-test-report.md)）
+
+1. **TX 描述符 `DISABLE_FB`**：单播数据置 `USE_DRIVER_RATE | DISABLE_FB` 会导致 TX 页/OQT 回收周期性停顿，实测吞吐 <5 Mbps；移除 `DISABLE_FB`，仅保留 `USE_DRIVER_RATE` 与 `TX_RATE`。管理/组播/EAPOL/ARP 固定 1 Mbps 同样不置 `DISABLE_FB`。
+2. **速率控制**：不使用 `HAS_RATE_CONTROL`/固件 RA，改由 mac80211 `minstrel_ht` 选速；按 `control.rates[0]` 填 `TX_RATE`（MCS=`0x0c+idx`）、SGI/CCK short preamble、40MHz BW，并补充 `RATE_ID[20:16]`（BGN 20M 1SS=3）与 H2C `0x40` 的 rate_id 字段。
+3. **SDIO TX**：发送缓冲 20480 字节，同 AC/同 MACID 最多 16 帧、15360 字节、8 字节对齐批处理（首帧 `agg_num=k` 并重算 checksum）；TX/RX/TX report 使用专用 `WQ_HIGHPRI | WQ_MEM_RECLAIM` workqueue；页/OQT 不足时 worker 内 `usleep_range(50,100)` 轮询（避免 HZ=100 下 `msecs_to_jiffies(2)` 变成 10 ms 停顿）。
+4. **EDCA**：`conf_tx` 将 AIFSN 换算为 `aifsn * slot_time + SIFS` 写入 bits[7:0]，保存 `edca_aifsn[]` 以便短/长 slot 切换时重算。
+5. **RX**：SDIO IRQ 读/清 `HISR` 但保持 `HIMR` 使能，随后调度高优先级 worker；修复 `RX0_REQ_LEN` CMD52 读低字节为 0 时需再读 1 字节并相加的硬件行为，否则请求截断导致后续描述符错位；C2H（`rpt_sel=1`）描述符仅按 `pkt_len` 前进；worker drain 上限 256。
+6. **能力调整**：AP 实测 `TX_AMSDU`/`SUPPORTS_AMSDU_IN_AMPDU`/`SUPPORT_FAST_XMIT` 丢包偏高，M9 默认移除，仅保留 `SIGNAL_DBM` + `AMPDU_AGGREGATION`。
+7. **验证**：AP WPA2-CCMP（信道 11，拥挤 2.4G，主机内置 `wlp0s20f3`）双向 TCP 14–27 Mbps、UDP 板→主机约 22 Mbps 0% 丢包；RX `drop=0 invalid=0`；AP 运行中热卸载无 WARN/oops；`make clean && make` 无 warning，`checkpatch` 0 errors/0 warnings/0 checks。
+
 ---
 
 ## 3. 测试矩阵
@@ -454,7 +468,8 @@
 | AP 模式（WPA2-CCMP） | `hostapd` + 客户端 | 关联、硬件加解密、组密钥/GTK rekey、重连正常 |
 | AP 多客户端 | `hostapd` + 2 客户端 | 已由 M7 验证：双客户端关联、并发 TCP、GTK rekey、60 秒长稳通过 |
 | 稳定性 | 20 次加载/卸载 + 15 次扫描 + 60 秒压测 | 已由 M7 验证：无 oops/WARN，内存/slab 无泄漏趋势 |
-| AMPDU/AMSDU | STA/AP `agg_status` + iperf3 + TX 调试日志 | 已由 M8 验证：BA 会话 active、A-MSDU 聚合帧出现、吞吐提升 |
+| AMPDU | STA/AP `agg_status` + iperf3 + TX 调试日志 | 已由 M8/M9 验证：BA 会话 active、聚合数据帧正常，吞吐提升 |
+| AP 吞吐（M9） | AP WPA2-CCMP + `wlp0s20f3` + iperf3 TCP/UDP 双向 | 双向 TCP 14–27 Mbps、UDP 约 22 Mbps 0% 丢包；RX `drop=0 invalid=0` |
 | 硬件 TX report | `debug=8` 卸载统计 + 管理帧 ACK | 已由 M8 验证：报告 ID 匹配、0 超时/0 未匹配 |
 
 ---

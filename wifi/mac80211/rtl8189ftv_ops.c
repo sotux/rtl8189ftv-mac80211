@@ -310,10 +310,7 @@ int rtl8189ftv_wifi_register(struct rtl8189ftv_dev *rtl)
 	int ret;
 
 	ieee80211_hw_set(hw, SIGNAL_DBM);
-	ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);
 	ieee80211_hw_set(hw, AMPDU_AGGREGATION);
-	ieee80211_hw_set(hw, TX_AMSDU);
-	ieee80211_hw_set(hw, SUPPORTS_AMSDU_IN_AMPDU);
 	hw->queues = 4;
 	hw->extra_tx_headroom = 40;
 	hw->sta_data_size = sizeof(struct rtl8189ftv_sta);

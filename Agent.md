@@ -14,7 +14,7 @@
 
 **只允许修改本仓库。** 除非用户明确要求，不要修改 `rtl8189ES_linux` 或 `openwrt` 中的任何文件。
 
-当前状态：M0–M7 以及 M8（AMPDU/AMSDU 与硬件 TX report）已完成。仓库已包含 Out-of-Tree 构建骨架、SDIO 寄存器读写、上电/下电序列、固件下载、eFuse 解析、MAC/BB/RF 初始化、LLT/队列初始化、`mac80211` 注册、RX 路径、TX 路径、STA/AP 模式、硬件 CAM 加密、M7 稳定性/性能清理验证，以及 AMPDU/AMSDU 聚合和硬件 TX report 支持。实板已验证 STA/AP WPA2、DHCP、硬件加解密、GTK rekey、双客户端并发、60 秒长稳、20 次加载/卸载、15 次连续扫描、BA 会话、A-MSDU 与 C2H TX report 匹配，无 WARN/oops，编译无 warning，`checkpatch.pl` 通过。测试记录见 `docs/m7-test-report.md` 与 `docs/m8-test-report.md`；后续工作为省电、LED/电源管理及更多客户端长稳等优化项。
+当前状态：M0–M8 及 M9（AP 吞吐修复）已完成。仓库已包含 Out-of-Tree 构建骨架、SDIO 寄存器读写、上电/下电序列、固件下载、eFuse 解析、MAC/BB/RF 初始化、LLT/队列初始化、`mac80211` 注册、RX 路径、TX 路径、STA/AP 模式、硬件 CAM 加密、M7 稳定性/性能清理验证、AMPDU 聚合与硬件 TX report，以及 M9 AP 吞吐修复。M9 改用 mac80211 `minstrel_ht` 软件速率控制、修复 TX 描述符 `DISABLE_FB`/`RATE_ID`/`SGI`、SDIO TX 多帧聚合、EDCA AIFS 时间编码、`RX0_REQ_LEN` 低字节为 0 的读法、C2H 描述符解析与 RX 中断屏蔽问题；移除 AP 丢包偏高的 `TX_AMSDU`/`SUPPORT_FAST_XMIT` 能力。实板 AP 模式 WPA2-CCMP 双向 TCP 约 14–27 Mbps、UDP 约 22 Mbps 0% 丢包，RX 无丢帧；STA/AP WPA2、DHCP、硬件加解密、GTK rekey、双客户端并发、60 秒长稳、20 次加载/卸载、15 次连续扫描、BA 会话与 C2H TX report 匹配均验证通过，无 WARN/oops，编译无 warning，`checkpatch.pl` 通过。测试记录见 `docs/m7-test-report.md`、`docs/m8-test-report.md` 与 `docs/m9-test-report.md`；后续工作为省电、LED/电源管理及更多客户端长稳等优化项。
 
 ---
 
@@ -50,15 +50,15 @@
 - 本板 eFuse：物理内容仅 18 字节（两个 section，logical map 0x000–0x00f，`rtl_id=0x8129`），`0x11A` MAC 地址为 `0xff`，channel plan/tx power/crystal 字段为空；驱动按规则警告并回退随机 MAC，TX 功率使用默认值（CCK `0x22`、HT40 `0x27`），crystal cap 默认 `0x20`。
 - SDIO RX/中断要点（M4 已验证）：
   - 本地寄存器：`SDIO_REG_HIMR=0x0014`、`HISR=0x0018`、`RX0_REQ_LEN=0x001C`（local device 0，偏移即 CMD52 地址）；HIMR 只需 `RX_REQUEST=BIT(0)`。
-  - `sdio_claim_irq` 回调运行在 SDIO 核心线程中且 **host 已被 claim**，回调内不可调用会 `sdio_claim_host()` 的寄存器读写封装；驱动在回调中直接 CMD52 写 HIMR=0 屏蔽中断，再用 workqueue 在进程上下文读取 `RX0_REQ_LEN` / RX FIFO 并在结束时恢复 HIMR。
+  - `sdio_claim_irq` 回调运行在 SDIO 核心线程中且 **host 已被 claim**，回调内不可调用会 `sdio_claim_host()` 的寄存器读写封装；M9 起回调中用 CMD52 读 `HISR` 并清除其状态位，**保持 `HIMR` 使能**（不写 HIMR=0，避免边沿丢失），随后 `queue_work(rtl->wq, &rx_work)`；worker 轮询 `RX0_REQ_LEN` 并读取 RX FIFO。`rx_stop`/cleanup 才写 `HIMR=0` 并 `cancel_work_sync`。
   - RX FIFO 通过 `WLAN_RX0FF_DEVICE_ID(7)`、`ftaddr=(7<<13)|(seq&3)` 读取；每次读取后 `seq++`；长度 `RND4`，大于 512 字节时按 512 字节块对齐读取（与厂商 `rtw_sdio_cmd53_align_size` 一致）。
-  - RX 聚合：`REG_TRXDMA_CTRL(0x010C).BIT(2)`、`REG_RXDMA_AGG_PG_TH(0x0280)=0x010f`、`REG_RXDMA_MODE_CTRL(0x0290)` 置 `BIT(1)|(3<<2)`；单次 `RX0_REQ_LEN` 可包含多个 24 字节 descriptor 帧，按 `round_up(24 + drvinfo_sz + shift + pkt_len, 8)` 遍历。
+  - RX 聚合：`REG_TRXDMA_CTRL(0x010C).BIT(2)`、`REG_RXDMA_AGG_PG_TH(0x0280)=0x010f`、`REG_RXDMA_MODE_CTRL(0x0290)` 置 `BIT(1)|(3<<2)`；单次 `RX0_REQ_LEN` 可包含多个 24 字节 descriptor 帧，按 `round_up(24 + drvinfo_sz + shift + pkt_len, 8)` 遍历；C2H（`rpt_sel=1`）描述符不含 drvinfo/shift，只按 `pkt_len` 前进；CMD52 读 `RX0_REQ_LEN` 若低字节为 0 需再读 1 字节低字节相加。
   - 让硬件真正开始接收必须同时满足：`REG_CR(0x0100)` 置 `MACTXEN|MACRXEN`（BIT6|BIT7）、`REG_FPGA0_RF_MODE(0x0800)` 置 CCK/OFDM 使能（BIT24|BIT25）、`REG_RCR(0x0608)` 与 `REG_RXFLTMAP0/1/2` 配置允许管理帧；M3 最初遗漏了 MAC RX/TX 与 CCK/OFDM 位，M4 已补上。
   - 扫描/接口手动测试：驱动不自动创建 netdev，需 `iw phy "$phy" interface add wlan0 type managed` 后 `ip link set wlan0 up`。
 - SDIO TX/STA 要点（M5 已验证）：
   - 40 字节 TX descriptor（`include/rtl8188f_xmit.h`）：`pkt_size` 为 802.11 负载长度，`offset=40`，置 `FIRST_SEG|LAST_SEG`，多播/广播置 `BMC`；SDIO 路径与厂商一致 **不置 `OWN` 位**。校验和为 `dword7` 低 16 位清零后对前 32 字节（16 个小端 u16）异或。
   - 队列映射：BE/BK→LOQ（SDIO device 6，页索引 2）、VI→MIQ（device 5，页索引 1）、VO/MGMT→HIQ（device 4，页索引 0）；descriptor `queue_sel` 用厂商 `QSLT_*` 值（BE=0、BK=2、VI=5、VO=7、MGMT=0x12）。
-  - 速率：`USE_DRIVER_RATE|DISABLE_FB` + `TX_RATE`（HT MCS=`0x0c+idx`，传统速率取 `hw_value`）；`DATA_RATE_FB_LIMIT=0x1f`，管理帧回退 1 Mbps；HT short GI / CCK short preamble 通过 dword5 bit4 设置。
+  - 速率（M9）：使用 mac80211 `minstrel_ht`（不设 `HAS_RATE_CONTROL`），描述符置 `USE_DRIVER_RATE` + `TX_RATE`（HT MCS=`0x0c+idx`，传统速率取 `hw_value`）+ `RATE_ID[20:16]`（BGN 20M 1SS=3）；**不要设置 `DISABLE_FB`**；`DATA_RATE_FB_LIMIT=0x1f`，管理帧/组播/EAPOL/ARP 固定 1 Mbps 且不置 `DISABLE_FB`；HT short GI / CCK short preamble 通过 dword5 bit4 设置，40MHz 通过 bit5 设置。
   - SDIO TX FIFO：`ftaddr=(device_id<<13)|((RND4(len)>>2)&0x1fff)`，长度大于 512 字节时按 512 字节向上取整后单次 CMD53 写入。
   - 页/OQT 流控：本地 `SDIO_REG_FREE_TXPG=0x20` 读 8 字节，偶数字节依次 HI/MID/LO/PUB；`AC_OQT_FREEPG=0x2a` 为 AC OQT 空闲计数；每帧所需页数 `DIV_ROUND_UP(skb->len,128)`。页不足时必须在 workqueue 中轮询/延迟重试，不能阻塞 `.tx` 原子上下文；本地寄存器 4 字节对齐访问可用 CMD53 加速。
   - STA 管理寄存器：`REG_MACID=0x610`（本机 MAC）、`REG_BSSID=0x618`、`REG_MSR=0x102`（linktype）、`REG_RESPONSE_RATE_SET=0x440`、`REG_INIRTS_RATE_SEL=0x480`、`REG_BCN_PSR_RPT=0x6a8`。
@@ -78,10 +78,10 @@
   - 高频突发下可能出现少量 `RX error/overflow HISR=0x40000021`（RX FIFO 溢出）及 `rx drop misc` 增长，不导致卡死；后续通过 RX 聚合/调度优化。外置 USB `mt7601u` 客户端在共享信道下 TCP 重传明显偏高。
   - 已启用 `IEEE80211_HW_SIGNAL_DBM`（`ieee80211_hw_set(hw, SIGNAL_DBM)`）；AP/STA station dump 可显示 dBm 信号。
   - 快速 STA 重连（约 3 秒间隔）在 10 次中出现 1 次对端认证/关联响应超时，立即重试及 4 秒间隔 5 次循环均成功，驱动侧无异常；稳定性测试建议间隔 ≥4 秒。
-- AMPDU/AMSDU 与硬件 TX report 要点（M8 已验证）：
-  - 能力/寄存器：`IEEE80211_HW_AMPDU_AGGREGATION | TX_AMSDU | SUPPORTS_AMSDU_IN_AMPDU | SUPPORT_FAST_XMIT`；HT cap 16K + `MAX_AMSDU`；`AMPDU_MAX_LENGTH(0x458)` 按对端 factor 取 `0x1fff/0x3fff/0x7fff`，`AMPDU_MIN_SPACE(0x45c)` 取 density；初始化 `AMPDU_BURST_MODE(0x4bc)=0x5f`；`RXFLTMAP1` 置 `BIT(8)` 允许 RX BAR。
+- AMPDU 与硬件 TX report 要点（M8 实现，M9 调整）：
+  - 能力/寄存器：当前只启用 `SIGNAL_DBM | AMPDU_AGGREGATION`，**不启用** `TX_AMSDU`/`SUPPORTS_AMSDU_IN_AMPDU`/`SUPPORT_FAST_XMIT`（AP 实测 A-MSDU 丢包偏高）；HT cap 16K；`AMPDU_MAX_LENGTH(0x458)` 按对端 factor 取 `0x1fff/0x3fff/0x7fff`，`AMPDU_MIN_SPACE(0x45c)` 取 density；初始化 `AMPDU_BURST_MODE(0x4bc)=0x5f`；`RXFLTMAP1` 置 `BIT(8) | BIT(10)` 允许 RX BAR 与 PS-Poll。
   - TX 聚合：`ampdu_action` TX_START 返回 `IMMEDIATE`；TX_OPERATIONAL 置 station/TID 位图（每 station `drv_priv` 独立）；QoS 单播且 `TX_CTL_AMPDU` + operational 时 descriptor dword2 置 `AGG_ENABLE(12)`、`AMPDU_DENSITY(22:20)`，dword3 置 `MAX_AGG_NUM(21:17)=0x1f`，否则置 `AGG_BREAK(16)`；TX 完成时对 AMPDU 帧置 `TX_STAT_AMPDU`，`ampdu_len=1`、`ampdu_ack_len=ack`，使 minstrel 能更新。
-  - A-MSDU：mac80211 fast-xmit 生成 `frag_list` 非线性 skb，发送缓冲必须 >=8192 字节，使用 `skb_copy_bits()` 复制，不能只 `memcpy(skb->data, skb->len)`；`TX_BUF_SIZE=8192` 可容纳 7935 字节 A-MSDU + 40 字节 descriptor。
+  - A-MSDU：M8 曾用 8192 字节缓冲与 `skb_copy_bits()` 支持 fast-xmit 非线性 skb；M9 因 AP 实测丢包偏高已移除该能力，发送缓冲改为 20480 字节用于 SDIO TX 多帧批处理（最大 16 帧 / 15360 字节聚合）。
   - 硬件 TX report：按 `rtl8xxxu` 初始化 `REG_TX_RPT_CTRL(0x4ec).BIT(1)`、`+1=0x02`、`REG_TX_RPT_TIME(0x4f0)=0xcdf0`。C2H 报文 `rpt_sel=1` 首字节 `0x03`（`C2H_CCX_TX_RPT`）；payload byte0 bit6=life time over、bit7=retry over，payload byte6/7 回显 `SW_DEFINE` 的 12 位报告 ID。
   - 仅对未聚合（`AGG_BREAK`）且带 `IEEE80211_TX_CTL_REQ_TX_STATUS` 的单播帧（管理帧/ADDBA/EAPOL）设置 descriptor `SPE_RPT(19)` + `SW_DEFINE`，延迟完成 skb；32 个 slot + 200 ms 超时 work（乐观 ACK 兜底并计数），停止/卸载时安全 flush。聚合数据帧不延迟完成，因为高吞吐时硬件按 A-MPDU 批次只上报部分报告，无法逐帧关联。实测管理/状态帧 `frames==events`、`timeouts==0`。
   - 曾踩坑：启用 `REG_TX_RPT_CTRL` 定时器对逐帧报告生成是必要的（关闭时报告数量显著减少）；debug 打印会大幅改变时序，测报告匹配/吞吐应使用 `debug=0`，只在停止前打开 `debug=8` 看 `tx report: frames/events/fail/timeouts/unmatched` 汇总。
@@ -274,11 +274,16 @@ rtl8189ftv-mac80211/
    - 20 次加载/卸载、15 次连续扫描、STA/AP 60 秒压测、AP 双客户端并发与 GTK rekey、最终构建 smoke 均通过；无 WARN/oops/泄漏趋势。
    - 代码清理：启用 `SIGNAL_DBM`、修正接口初始化失败路径、Beacon 寄存器常量语义化；`make clean && make` 无 warning，`checkpatch.pl` 通过。
    - 测试报告见 `docs/m7-test-report.md`；M8 接着完成了 AMPDU/AMSDU 与硬件 TX report（见下一条）。
-9. **M8 AMPDU/AMSDU 与硬件 TX report（已完成）**
-   - 启用 `IEEE80211_HW_AMPDU_AGGREGATION` / `TX_AMSDU` / `SUPPORTS_AMSDU_IN_AMPDU` / `SUPPORT_FAST_XMIT`，HT 能力为 16K + `MAX_AMSDU`；TX 描述符按 station/TID BA 会话置 `AGG_ENABLE/AGG_BREAK`、`AMPDU_DENSITY`、`MAX_AGG_NUM`；`RXFLTMAP1` 增加 BAR（BIT8）。
-   - A-MSDU 使用 8192 字节 TX 缓冲和非线性 `skb_copy_bits()`；TX report 解析 C2H `CCX_TX_RPT(0x03)`，对未聚合 `REQ_TX_STATUS` 单播帧延迟完成并按 payload 的 12 位 ID + 失败标志回传真实 ACK；聚合数据帧标记 `TX_STAT_AMPDU`。
-   - STA/AP WPA2-CCMP 实测 BA 会话 active、A-MSDU 3032 字节帧、吞吐提升，报告帧全部匹配且 0 超时；5 次加载/卸载、扫描与 AP 运行中 rmmod 无 WARN/oops；`checkpatch` 0 errors/0 warnings/0 checks。
+9. **M8 AMPDU 与硬件 TX report（已完成，部分能力在 M9 调整）**
+   - 启用 `IEEE80211_HW_AMPDU_AGGREGATION`；TX 描述符按 station/TID BA 会话置 `AGG_ENABLE/AGG_BREAK`、`AMPDU_DENSITY`、`MAX_AGG_NUM`；`RXFLTMAP1` 增加 BAR（BIT8）。
+   - 对未聚合 `REQ_TX_STATUS` 单播帧通过 C2H `CCX_TX_RPT(0x03)` 按 12 位报告 ID 回传真实 ACK/失败；聚合数据帧标记 `TX_STAT_AMPDU`。M8 曾启用 A-MSDU/fast-xmit，M9 已关闭。
    - 测试报告见 `docs/m8-test-report.md`；剩余 backlog：省电、LED/电源管理、更多客户端长稳。
+10. **M9 AP 吞吐修复（已完成）**
+   - **速率控制**：使用 mac80211 `minstrel_ht`（不加 `HAS_RATE_CONTROL`），TX 描述符对单播数据置 `USE_DRIVER_RATE` 并按 `control.rates[0]` 填 `TX_RATE`/SGI/`RATE_ID[20:16]`；**禁止对单播数据设置 `DISABLE_FB`**（实测会导致 TX 页/OQT 回收周期性停顿，吞吐 <5 Mbps）。管理/组播/EAPOL/ARP 固定 1 Mbps + `USE_DRIVER_RATE`，但同样不要置 `DISABLE_FB`。
+   - **SDIO TX**：`TX_BUF_SIZE=20480`，同 AC/同 MACID 最多 16 帧、15360 字节、8 字节对齐打包，首帧 `agg_num=k` 并重算 checksum；使用独立的 `WQ_HIGHPRI | WQ_MEM_RECLAIM` workqueue 处理 TX/RX/TX report；页/OQT 不足时在 worker 内 `usleep_range(50,100)` 轮询（不要用 `msecs_to_jiffies(2)`：HZ=100 时会变成 10 ms 停顿）。
+   - **EDCA**：`conf_tx` 必须把 AIFSN 换算为 `aifsn * slot_time + SIFS` 写入 EDCA bits[7:0]，并保存 `edca_aifsn[]` 供短/长 slot 切换重算（2.4G HT 20/40MHz SIFS=16，legacy NOHT=10）。
+   - **RX**：SDIO IRQ 不屏蔽 `HIMR`（读/清 `HISR` 后直接调度 worker，避免边沿丢失导致 FIFO 溢出）；`RX0_REQ_LEN` 若 CMD52 读到低字节为 0，需再读 1 字节低字节并相加（否则请求截断导致后续描述符错位）；C2H（`rpt_sel=1`）描述符只按 `pkt_len` 前进，不带 drvinfo/shift；worker 上限 256。
+   - 实测（AP WPA2-CCMP、信道 11、拥挤 2.4G、主机内置 `wlp0s20f3`）：双向 TCP 14–27 Mbps（修复前板→主机约 0.9–1 Mbps），UDP 板→主机约 22 Mbps 0% 丢包；停止统计 `rx drop=0 invalid=0`；`checkpatch` 0 errors/0 warnings/0 checks。测试报告见 `docs/m9-test-report.md`。
 
 ---
 
@@ -416,8 +421,12 @@ insmod /tmp/rtl8189ftv.ko
 18. **AP 测试环境**：只使用主机内置无线 `wlp0s20f3`（或等效备用网卡），不要改动外置 USB 网卡（`wlxa047d762edf1`）的现有连接以免主机断网；测试后删除临时 NetworkManager profile 并恢复主机连接；`fw4` 默认拒绝独立 `wlan0` 输入，临时测试需放行并在结束后 reload firewall。
 19. **省电与广播延迟**：客户端主机开着 Wi-Fi 省电时，AP 的广播/ARP 首个包可能延迟几十到几百毫秒（DTIM 唤醒），不要误判为组密钥失败；测试时关闭客户端省电并在报告中注明。AP 多客户端已在 M7 验证 2 客户端，AMPDU/AMSDU 已在 M8 实现并验证。
 20. **双网卡测试与主机联网恢复**：双客户端测试会临时占用外置 USB 网卡导致主机断网（有线 SSH 仍可用）；测试前记录 CHULAI/CHULAI-2.4G profile 的 UUID 与 `autoconnect` 状态，临时关闭其自动连接，测试后删除临时 profile、恢复 `autoconnect` 并重新激活既有 CHULAI 或 CHULAI-2.4G profile，确认主机默认路由与联网恢复。不要把无线密码写进仓库。
-21. **RX FIFO 溢出与重传**：高 MCS 突发下 SDIO RX FIFO 可能溢出，dmesg 出现 `RX error/overflow HISR=0x4...0021`，station `rx drop misc` 增长；不要把它当作加密失败。M8 已启用 AMPDU/AMSDU 与硬件 TX report，但共享信道下吞吐仍受环境与客户端网卡影响；评估性能时记录信道占用、客户端网卡型号（外置 mt7601u 重传偏高）与双客户端并发状态。
-22. **快速重连时序**：重启 `wpa_supplicant` 快速重连时若等待过短，可能遇到对端认证/关联响应超时（重试即可成功）；稳定性测试使用 ≥4 秒间隔并确认 wpa_supplicant 进程与前一次 scan/连接已退出，避免把测试时序问题误判为驱动挂死。
+21. **RX FIFO 溢出与重传**：高 MCS 突发下 SDIO RX FIFO 仍可能偶发溢出（HISR bit5 RXFOVW）；M9 已改为 IRQ 不屏蔽 HIMR、读清 HISR 并调度高优先级 worker、修复 `RX0_REQ_LEN` 截断与 C2H 描述符错位，使常规吞吐下 `rx drop=0 invalid=0`。不要把溢出误判为加密失败；评估性能时记录信道占用、客户端网卡与双客户端状态。
+22. **TX `DISABLE_FB` 陷阱**：单播数据描述符若置 `DISABLE_FB`，实测 AP 吞吐会掉到 5 Mbps 以下（TX 页/OQT 回收出现周期性长停顿）；保持 `USE_DRIVER_RATE=1` 且 `DISABLE_FB=0`。mac80211 选速使用 `minstrel_ht`，不要在描述符中硬编码 MCS/不使用 firmware RA。
+23. **RX0_REQ_LEN 低字节为 0**：8188F SDIO 本地寄存器 0x1c 用 CMD52 读 2 字节时，若返回值的低字节为 0，必须再读 1 字节并相加（厂商 `CMD52_ACCESS_HISR_RX_REQ_LEN` 特殊处理）；否则 RX 请求被截断，后续描述符错位，表现为大量 `rx invalid` / `invalid packet`。
+24. **HISR/RX0_REQ_LEN 只能用 CMD52**：8188F 的本地 0x18/0x1c 寄存器不要用 CMD53 读写（实测 CMD53 读 HISR 会拿到错误状态并导致中断无法清除、RX overflow 激增）；TX 页状态 0x20 等 4 字节对齐寄存器可用 CMD53。
+25. **HZ=100 的延迟陷阱**：OpenWrt 内核 `CONFIG_HZ=100`，`msecs_to_jiffies(2)` 实际是 10 ms；TX work/OQT 等待不要用毫秒级 delayed_work 重试，改为 worker 内 `usleep_range()` 轮询或立即重排。
+26. **快速重连时序**：重启 `wpa_supplicant` 快速重连时若等待过短，可能遇到对端认证/关联响应超时（重试即可成功）；稳定性测试使用 ≥4 秒间隔并确认 wpa_supplicant 进程与前一次 scan/连接已退出，避免把测试时序问题误判为驱动挂死。
 
 ---
 

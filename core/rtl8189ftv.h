@@ -84,6 +84,7 @@ extern unsigned int rtl8189ftv_debug;
 
 struct rtl8189ftv_sta {
 	u8 macid;
+	u8 rate_id;
 	unsigned long tid_tx_operational;
 };
 
@@ -107,10 +108,16 @@ struct rtl8189ftv_dev {
 	u32 rcr;
 	u32 rx_fifo_seq;
 	u8 *rx_buf;
+	struct workqueue_struct *wq;
 	struct work_struct rx_work;
 	unsigned long rx_packets;
 	unsigned long rx_c2h;
 	unsigned long rx_dropped;
+	unsigned long rx_crc_err;
+	unsigned long rx_icv_err;
+	unsigned long rx_invalid;
+	unsigned long rx_bad_len;
+	unsigned long rx_bad_rate;
 	unsigned long rx_errors;
 	struct sk_buff_head tx_pending;
 	struct delayed_work tx_work;
@@ -128,13 +135,19 @@ struct rtl8189ftv_dev {
 	bool associated;
 	bool ht_associated;
 	u16 macid_map;
+	u8 rate_id;
 	DECLARE_BITMAP(cam_map, RTL8189FTV_CAM_ENTRIES);
 	struct mutex cam_mutex;
 	u8 bmc_key_idx;
 	u8 bssid[ETH_ALEN];
 	u8 slot_time;
+	u8 edca_aifsn[4];
 	u32 rts_threshold;
 	unsigned long tx_packets;
+	unsigned long tx_batches;
+	unsigned long tx_ampdu_frames;
+	unsigned long tx_credit_waits;
+	unsigned long tx_credit_retries;
 	unsigned long tx_bytes;
 	unsigned long tx_dropped;
 	unsigned long tx_errors;

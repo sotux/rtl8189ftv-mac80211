@@ -4,7 +4,7 @@
 
 本项目的目标是用一个可独立编译、可热加载的 Out-of-Tree 内核模块，替换 Realtek 专有驱动 `rtl8189fs`（源码位于 [`../rtl8189ES_linux`](../rtl8189ES_linux)）。驱动只负责硬件相关部分，802.11 状态机、扫描、认证、关联、速率控制等交给内核 `mac80211` 子系统完成。
 
-> 当前状态：**M0–M7 及 AMPDU/AMSDU、硬件 TX report 扩展已完成**——在 M6 的 AP 模式与硬件 CAM 加密、M7 稳定性验证基础上，当前驱动已启用 `mac80211` AMPDU/AMSDU（HT 16K/MAX_AMSDU、TX 聚合描述符、RX BAR 过滤、8192 字节非线性 skb 发送）与基于 C2H `CCX_TX_RPT` 的硬件 TX report（对未聚合的 `REQ_TX_STATUS` 单播帧延迟完成并回传真实 ACK/失败状态；聚合数据帧以 `TX_STAT_AMPDU` 完成）。实板验证 STA/AP WPA2-CCMP、聚合会话、A-MSDU、GTK rekey、AP 运行中安全卸载、扫描与重复加载卸载，无 WARN/oops；`make clean && make` 无 warning/error，`checkpatch.pl` 通过。测试详情见 [docs/m8-test-report.md](./docs/m8-test-report.md) 与 [docs/m7-test-report.md](./docs/m7-test-report.md)。当前仍不启用 AP/STA 省电、LED/电源管理；本板 eFuse 严重不完整（仅 18 字节物理数据、`0x11A` MAC 为 `0xff`），驱动按计划警告并回退随机 MAC，crystal cap/TX 功率使用默认值。
+> 当前状态：**M0–M8 及 M9（AP 吞吐修复）已完成**——在 M8 AMPDU/硬件 TX report 基础上，M9 修复了导致 AP 吞吐极差的 SDIO/TX/RX 关键问题：TX 描述符不再对单播数据设置 `DISABLE_FB`，默认使用 mac80211 `minstrel_ht` 软件速率控制并正确填写 `USE_DRIVER_RATE`/`TX_RATE`/`SGI`/`RATE_ID`；SDIO TX 支持多帧聚合与 `rtl->wq` 高优先级工作队列；修正 `conf_tx` EDCA AIFS 时间编码与短/长 slot 重算；RX 中断不再屏蔽 `HIMR` 并修复 `RX0_REQ_LEN` 低字节为 0 的硬件读法、C2H 描述符不携带 drvinfo/shift 的解析问题。A-MSDU/`SUPPORT_FAST_XMIT` 在 AP 实测中丢包偏高，M9 默认不再启用（仅保留 `SIGNAL_DBM` + `AMPDU_AGGREGATION`）。实板 AP 模式测试（主机内置 `wlp0s20f3`，1 m 左右，信道 11，拥挤 2.4 GHz 环境）双向 TCP 约 14–27 Mbps（较修复前板→主机约 0.9–1 Mbps 提升 15–20 倍），UDP 板→主机约 22 Mbps 且 0% 丢包；RX `drop=0 / invalid=0`，WPA2-CCMP，AP 运行中热卸载无 WARN/oops；`make clean && make` 无 warning/error，`checkpatch.pl` 通过。测试详情见 [docs/m9-test-report.md](./docs/m9-test-report.md)、[docs/m8-test-report.md](./docs/m8-test-report.md) 与 [docs/m7-test-report.md](./docs/m7-test-report.md)。当前仍不启用 AP/STA 省电、LED/电源管理；本板 eFuse 严重不完整（仅 18 字节物理数据、`0x11A` MAC 为 `0xff`），驱动按计划警告并回退随机 MAC，crystal cap/TX 功率使用默认值。
 >
 > 后续所有实现与验证约定见 [Agent.md](./Agent.md)，详细计划见 [docs/implementation-plan.md](./docs/implementation-plan.md)。
 
@@ -113,10 +113,10 @@ RTL8188F 系列使用“伪地址”映射到 SDIO function 1 的不同设备 ID
 
 ### 3.2 数据路径
 
-- **TX**：`mac80211` 交付 `sk_buff` -> 预留并填充 **40 字节 TX descriptor**（`TXDESC_SIZE = 40`，偏移 `TXDESC_OFFSET = 40`）-> 按 AC 选择 HIQ/MIQ/LOQ（Beacon 使用 `queue_sel=0x10` 进入 HIQ 并插到待发队列头部）-> CMD53 写入对应 TX FIFO。描述符位域见 `include/rtl8188f_xmit.h`；硬件加密时填写 `SEC_TYPE[23:22]`（WEP/TKIP=1、CCMP=3），AP 组播/广播使用组密钥时置 `EN_DESC_ID[21]` 并将 `MACID` 指向 CAM 索引。启用 AMPDU/AMSDU 后，TID 会话 operational 的 QoS 单播帧置 `AGG_ENABLE[12]`、`AMPDU_DENSITY[22:20]` 与 `MAX_AGG_NUM[21:17]=0x1f`，其余置 `AGG_BREAK[16]`；mac80211 fast-xmit 软件聚合的 A-MSDU 通过 `skb_copy_bits()` 支持非线性 skb（发送缓冲区 8192 字节）。需要真实 TX status 的未聚合单播帧（管理帧/EAPOL 等）置 `SPE_RPT[19]` 与 `SW_DEFINE` 报告 ID，由硬件 `C2H_CCX_TX_RPT` 回传 ACK/失败状态。
-- **RX**：中断触发后从 RX0 FIFO 通过 CMD53 读取数据 -> 每条记录前有 **24 字节 RX status descriptor** -> 解析长度、速率、加密、PHY 状态等信息，剥离 descriptor 与 driver info 后通过 `ieee80211_rx_irqsafe()` 上交 `mac80211`。RX status `security` 非零且 `swdec=0` 时上报 `RX_FLAG_DECRYPTED`（硬件已解密）；`rpt_sel=1` 的 C2H 报文交给 `rtl8189ftv_tx_report_c2h()` 解析硬件 TX report，不上交 mac80211。`RXFLTMAP1` 允许 RX BAR（BIT8）以支持 RX Block Ack。位域见 `include/rtl8188f_xmit.h` 中的 `RX_STATUS_DESC_*_8188F` 宏。
+- **TX**：`mac80211` 交付 `sk_buff` -> 预留并填充 **40 字节 TX descriptor** -> 按 AC 选择 HIQ/MIQ/LOQ（Beacon 使用 `queue_sel=0x10` 进入 HIQ）-> workqueue 将同 AC/同 MACID 的最多 16 帧、15 KiB 数据按 8 字节对齐打包后一次 CMD53 写入 TX FIFO（`TX_BUF_SIZE=20480`，首帧 `agg_num=k` 并重算 checksum）。单播数据由 mac80211 `minstrel_ht` 选速：描述符置 `USE_DRIVER_RATE[8]`、`TX_RATE[6:0]`（legacy 0–11 / HT MCS 12+MCS）、短 GI/CCK short preamble、`RATE_ID[20:16]`（BGN 20M 1SS=3），**不要设置 `DISABLE_FB`**（实测置位会导致 TX 完成/页回收周期性停顿，吞吐降到 5 Mbps 以下）。AP 组播/广播、管理帧、EAPOL/ARP 等特殊帧固定 1 Mbps；TID 会话 operational 的 QoS 单播帧置 `AGG_ENABLE[12]`、`AMPDU_DENSITY[22:20]` 与 `MAX_AGG_NUM[21:17]=0x1f`，其余置 `AGG_BREAK[16]`。硬件加密时填写 `SEC_TYPE[23:22]`（WEP/TKIP=1、CCMP=3），AP 组播/广播使用组密钥时置 `EN_DESC_ID[21]` 并将 `MACID` 指向 CAM 索引。未聚合且带 `IEEE80211_TX_CTL_REQ_TX_STATUS` 的单播帧置 `SPE_RPT[19]` 与 `SW_DEFINE` 报告 ID，由硬件 `C2H_CCX_TX_RPT` 回传 ACK/失败状态。默认不启用 `TX_AMSDU`/`SUPPORTS_AMSDU_IN_AMPDU`/`SUPPORT_FAST_XMIT`（AP 模式下 A-MSDU 丢包偏高，M9 已移除）。
+- **RX**：SDIO 中断读取/清除 `HISR`（保持 `HIMR` 使能，不屏蔽 RX_REQUEST，避免中断边沿丢失导致 RX FIFO 溢出），随后调度高优先级工作队列；worker 轮询 `RX0_REQ_LEN`（注意 8188F CMD52 读在低字节为 0 时需再读 1 字节低字节，否则会截断请求并导致后续帧错位），通过 CMD53 读取 RX0 FIFO，再逐条解析 **24 字节 RX status descriptor**（`rpt_sel=1` 的 C2H 描述符不含 drvinfo/shift，需只按 `pkt_len` 前进），剥离 descriptor/driver info 后通过 `ieee80211_rx_irqsafe()` 上交 `mac80211`。RX status `security` 非零且 `swdec=0` 时上报 `RX_FLAG_DECRYPTED`（硬件已解密）；`rpt_sel=1` 的 C2H 报文交给 `rtl8189ftv_tx_report_c2h()`，不上交 mac80211。`RXFLTMAP1` 允许 RX BAR（BIT8）与 PS-Poll（BIT10）以支持 RX Block Ack 和 AP 省电轮询。位域见 `include/rtl8188f_xmit.h` 中的 `RX_STATUS_DESC_*_8188F` 宏。
 - **AP / 加密**：AP 使用 `MSR` linktype 3、Beacon 寄存器与 `ieee80211_beacon_get()`；客户端 `sta_add` 分配 MACID（1–15，0 保留给组播/广播），通过 H2C `0x40` 配置每 MACID 速率掩码、通过 H2C `0x01` 上报媒体状态（AP 启动用 role 0，AP 客户端用 role STA=1）。硬件加密通过 16 项 CAM 完成，密钥管理见 `wifi/mac80211/rtl8189ftv_crypto.c`。
-- **中断与休眠**：SDIO 寄存器访问可能休眠，严禁在硬中断上下文中直接访问设备。使用线程化中断 / 工作队列处理 RX 与 TX 完成。
+- **中断与休眠**：SDIO 寄存器访问可能休眠，严禁在硬中断上下文中直接访问设备。RX 与 TX 使用 `alloc_workqueue(WQ_HIGHPRI | WQ_MEM_RECLAIM)` 创建的专用 `rtl->wq`；停止/卸载路径统一 cancel/destroy，避免 `system_wq` 与模块生命周期竞争。
 
 ### 3.3 硬件初始化顺序（厂商流程摘要）
 
@@ -389,6 +389,7 @@ ip addr add 192.168.50.1/24 dev wlan0
 | M6 | 已完成 | AP 模式、硬件 CAM 加密与稳定性 | hostapd 正常启动，开放/WPA2-CCMP 客户端关联、DHCP、组密钥、重连/重密钥与 iperf3 通过；AP 运行中 `rmmod` 无 WARN/oops |
 | M7 | 已完成 | 稳定性、性能、双客户端验证与清理 | 20 次加载/卸载与 slab/内存检查、15 次连续扫描、STA 60 s 压测、AP 双客户端并发/60 s 长稳均无 WARN/oops；编译无 warning、`checkpatch` 通过；优化项已评估归档 |
 | M8 | 已完成 | AMPDU/AMSDU 与硬件 TX report | 启用 mac80211 AMPDU/AMSDU，完成 TX 聚合描述符、RX BAR、A-MSDU 非线性 skb 与 C2H TX report 解析；STA/AP WPA2-CCMP 吞吐提升，BA 会话 active，状态帧 report 全部匹配无超时；`checkpatch` 通过 |
+| M9 | 已完成 | AP 吞吐修复与速率控制清理 | 修复 `DISABLE_FB`、SDIO TX 多帧聚合、EDCA AIFS、`RX0_REQ_LEN` 低字节为 0、C2H 描述符解析与 RX 中断屏蔽问题；改用 mac80211 `minstrel_ht`；AP 双向 TCP 14–27 Mbps、UDP 22 Mbps 0% 丢包，RX 无丢帧，`checkpatch` 通过 |
 
 ---
 
@@ -438,5 +439,6 @@ ip addr add 192.168.50.1/24 dev wlan0
 - [实现计划](./docs/implementation-plan.md)：分阶段实现路线、测试矩阵与验收标准。
 - [M7 测试报告](./docs/m7-test-report.md)：加载卸载、连续扫描、STA/AP 长稳、双客户端与优化评估记录。
 - [M8 测试报告](./docs/m8-test-report.md)：AMPDU/AMSDU 与硬件 TX report 实现、STA/AP 验证与已知限制。
+- [M9 测试报告](./docs/m9-test-report.md)：AP 吞吐极差根因修复（TX 描述符、速率控制、SDIO 批处理、EDCA、RX 长度/中断）、实测吞吐与回归。
 - [固件对比报告](./docs/firmware-comparison.md)：OpenWrt 上游、Realtek 厂商源码数组与开源 open-rtl8188-fw 的功能与吞吐对比。
 - `docs/`：后续开发相关文档（设计说明、寄存器笔记、调试记录、测试报告、计划等）统一放在该目录下。

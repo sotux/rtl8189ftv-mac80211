@@ -1,0 +1,73 @@
+# M9 AP 吞吐修复测试报告
+
+测试时间：2026-12-23
+目标板：Orange Pi Zero Plus（Allwinner H5），OpenWrt 25.12.7 / Linux `6.12.122`
+主机：有线 `enp176s0`（`192.168.1.100/24`）连接开发板 LAN `192.168.1.1`；无线测试使用主机内置 `wlp0s20f3`，外置 USB 网卡 `wlxa047d762edf1` 保持原连接不参与测试。
+AP：OpenWrt `hostapd`，SSID `Orange_Pi`，WPA2-CCMP，信道 11，HT20；客户端 `wlp0s20f3` 关闭 Wi-Fi power save。
+
+## 1. 现象
+
+修复前 AP 模式 `iperf3`（主机客户端 `wlp0s20f3`）：
+
+- 主机→板卡 TCP：约 4–7 Mbps receiver，sender 出现数百次重传；
+- 板→主机 TCP（`-R`）：约 0.7–1 Mbps receiver，出现 0 速率停顿；
+- 抓取停止统计：RX `drop` 数百至上千，`rx invalid` 占比约 8–15%，并伴随偶发 RX FIFO overflow（`HISR=0x40000021`）和 `beacon valid timeout`。
+
+## 2. 根因定位与修复
+
+1. **TX 描述符 `DISABLE_FB`**
+   - 强制固定 MCS4/MCS7 实验发现单帧/AMPDU 吞吐均被限制在约 3–6 Mbps，与速率无关，且 TX 页/OQT 回收长期等待。
+   - 仅将单播数据描述符由 `USE_DRIVER_RATE | DISABLE_FB + TX_RATE` 改为 `USE_DRIVER_RATE + TX_RATE`（不置 `DISABLE_FB`），强制 MCS7 吞吐立即恢复到约 19.9 Mbps。
+   - 修复：单播数据、管理帧、组播/EAPOL/ARP 均不设置 `DISABLE_FB`；管理/组播/特殊帧固定 1 Mbps。
+
+2. **速率控制改为 mac80211 `minstrel_ht`**
+   - 移除 `IEEE80211_HW_HAS_RATE_CONTROL` 与固件 RA 依赖；按 `info->control.rates[0]` 填写描述符 `TX_RATE`（legacy 0–11 / HT `0x0c + MCS`）、SGI（dword5 bit4）、CCK short preamble、40MHz BW。
+   - 描述符补充 `RATE_ID[20:16]`（BGN 20M 1SS = 3），H2C `0x40` 同步填写 rate_id，避免 rate_id=0 对应非法 2SS/40M 表。
+   - 保留 `SIGNAL_DBM` + `AMPDU_AGGREGATION`；移除 AP 实测丢包偏高的 `TX_AMSDU` / `SUPPORTS_AMSDU_IN_AMPDU` / `SUPPORT_FAST_XMIT`。
+
+3. **SDIO TX 多帧批处理与工作队列**
+   - TX 缓冲提升到 20480 字节，同 AC/同 MACID 最多 16 帧、15360 字节、8 字节对齐打包，首帧 `agg_num=k` 并重算 descriptor checksum。
+   - TX/RX/TX report 使用专用 `alloc_workqueue(WQ_HIGHPRI | WQ_MEM_RECLAIM)`；probe/remove/error path 正确创建与销毁。
+   - 页/OQT 不足时在 worker 内 `usleep_range(50, 100)` 轮询（等待上限 2000 次），避免 `msecs_to_jiffies(2)` 在 OpenWrt `CONFIG_HZ=100` 下变成 10 ms 停顿。
+
+4. **EDCA AIFS 修正**
+   - `conf_tx` 将 AIFSN 换算为硬件时间值 `aifsn * slot_time + SIFS` 写入 EDCA bits[7:0]；保存 `edca_aifsn[]`，短/长 slot 切换时重算（2.4G HT 20/40MHz SIFS=16，legacy NOHT SIFS=10）。
+
+5. **RX `RX0_REQ_LEN` 截断与描述符错位**
+   - 抓包发现单次请求长度为 256 的倍数时，2 字节 CMD52 读回的低字节为 0，实际帧长度被截断，导致后续帧在 buffer 中错位并产生大量 `rx invalid`。
+   - 按厂商 `CMD52_ACCESS_HISR_RX_REQ_LEN` 逻辑：读到低字节为 0 时再读 1 字节并累加，`rx invalid` 降为 0。
+
+6. **RX C2H 描述符与中断**
+   - `rpt_sel=1` 的 C2H 描述符不携带 drvinfo/shift，修改解析：只取 `pkt_len` 并按 `24 + pkt_len` 前进；此前按普通帧解析导致 C2H 后整段 buffer 错位。
+   - SDIO IRQ 不再写 `HIMR=0` 屏蔽 RX 中断，而是在 host 已 claim 上下文中用 CMD52 读/清 `HISR` 后 `queue_work(rtl->wq, &rx_work)`，避免边沿丢失造成 RX FIFO 溢出；worker drain 上限 256。
+   - 保持 HISR/RX0_REQ_LEN 使用 CMD52（实测 CMD53 读 HISR 会导致错误状态和 RX overflow 激增）。
+
+## 3. 实测结果
+
+环境为拥挤 2.4 GHz 信道 11，主机 `wlp0s20f3` 与开发板相距约 1 m（RSSI 约 -30 ~ -40 dBm），不同时段吞吐受周边 AP 干扰有波动，以下为修复后多次测试范围：
+
+| 场景 | 结果 |
+| --- | --- |
+| 主机→板卡 TCP（10 s） | 约 15–18 Mbps receiver（典型 sender 18.2–18.8 Mbps，retrans 4–15；拥挤时段降到 7–10 Mbps） |
+| 板→主机 TCP（10 s） | 约 14–27 Mbps receiver（典型 18.6–24.8 Mbps，部分轮次 26.9–27 Mbps） |
+| 板→主机 UDP（50M offered，5 s） | 21.8–22.1 Mbps sender/receiver，0% 丢包 |
+| 主机→板卡 UDP（50M offered，5 s） | 约 15.6–16.3 Mbps，0.3% 丢包 |
+| `rx stop` 统计（约 19 s 混合流量） | `pkts=19336 drop=0 err=3 c2h=3 crc=0 icv=0 invalid=0 bad_len=0 bad_rate=0` |
+| 45 s 空闲 | 无新增 `beacon valid timeout`、无 RX overflow 日志 |
+| host link 速率 | `rx bitrate: 72.2 MCS7 short GI`，`tx bitrate: 65–72.2 MCS6/MCS7`（随环境波动） |
+
+修复前板→主机约 0.9–1 Mbps，修复后约 14–27 Mbps；主机→板卡由约 4–6 Mbps 提升到约 15–18 Mbps。
+
+## 4. 构建与回归
+
+- `make clean && make`：无 warning/error。
+- `scripts/checkpatch.pl --no-tree -f` 检查修改的 `rtl8189ftv_tx.c`、`rtl8189ftv_rx.c`、`rtl8189ftv_ops.c`、`rtl8189ftv_sdio.c`、`rtl8189ftv.h`：0 errors / 0 warnings / 0 checks。
+- AP WPA2-CCMP 连接、DHCP、双向流量、AP 运行中 `rmmod` 正常；无 WARN/BUG/oops。
+- 本次实板回归聚焦 AP 模式；STA 路径的速率选择同步改为 `minstrel_ht`，其余 STA 功能沿用 M8 验证结果。
+
+## 5. 已知限制
+
+- 测试环境 2.4 GHz 干扰强，吞吐数值存在明显时段波动；评估时应同时记录信道、占用与 RSSI。
+- 硬件在 A-MPDU 聚合时只按批次上报少量 CCX TX report，聚合数据帧仍以 `TX_STAT_AMPDU` 乐观完成。
+- 高突发下 RX FIFO 仍可能出现极少量 overflow 计数；常规 TCP/UDP 测试已无 RX 丢帧。
+- 尚未实现 AP/STA 省电、LED/电源管理及更多客户端长稳。
