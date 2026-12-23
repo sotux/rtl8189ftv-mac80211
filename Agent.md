@@ -13,11 +13,12 @@
 - 当前 Realtek 参考源码：`$HOME/projects/rtl8189fs/rtl8189FS_linux_v5.15.6-11-g51d21ab4e.20230207`（版本 `v5.15.6-11-g51d21ab4e.20230207`）
 - 本仓库对该参考源码的梳理：`docs/vendor-v5.15.6-reference.md`（固件/eFuse/SDIO/TX-RX 描述符/PHY 校准/寄存器速查）
 - 对照 v5.15.6 的缺陷与性能改善清单：`docs/vendor-v5.15.6-improvements.md`（P0/P1 优先级、修复建议与验证顺序）
+- P0-1 方案 2 实施计划：`docs/software-rate-control-plan.md`（mac80211 `minstrel_ht` 软件速率控制、真实 TX status、A-MPDU 分阶段方案）
 - OpenWrt 源码：`$HOME/projects/openwrt`（当前分支 `openwrt-25.12.7-cust`，内核 `6.12.122`）
 
 **只允许修改本仓库。** 除非用户明确要求，不要修改 `rtl8189ES_linux` 或 `openwrt` 中的任何文件。
 
-当前状态：M0–M8、M9（AP 吞吐修复）及 SDIO RX 路径优化已完成。仓库已包含 Out-of-Tree 构建骨架、SDIO 寄存器读写、上电/下电序列、固件下载、eFuse 解析、MAC/BB/RF 初始化、LLT/队列初始化、`mac80211` 注册、RX 路径、TX 路径、STA/AP 模式、硬件 CAM 加密、M7 稳定性/性能清理验证、AMPDU 聚合与硬件 TX report，以及 M9 AP 吞吐修复。M9 改用 mac80211 `minstrel_ht` 软件速率控制、修复 TX 描述符 `DISABLE_FB`/`RATE_ID`/`SGI`、SDIO TX 多帧聚合、EDCA AIFS 时间编码、`RX0_REQ_LEN` 低字节为 0 的读法、C2H 描述符解析与 RX 中断屏蔽问题；移除 AP 丢包偏高的 `TX_AMSDU`/`SUPPORT_FAST_XMIT` 能力。实板 AP 模式 WPA2-CCMP 双向 TCP 约 14–27 Mbps、UDP 约 22 Mbps 0% 丢包，RX 无丢帧；STA/AP WPA2、DHCP、硬件加解密、GTK rekey、双客户端并发、60 秒长稳、20 次加载/卸载、15 次连续扫描、BA 会话与 C2H TX report 匹配均验证通过，无 WARN/oops，编译无 warning，`checkpatch.pl` 通过。测试记录见 `docs/m7-test-report.md`、`docs/m8-test-report.md` 与 `docs/m9-test-report.md`；2026-12-22 完成 SDIO RX 路径优化：`HISR`+`RX0_REQ_LEN` 单次 8 字节 CMD53、`RX0_REQ_LEN` 4 字节 CMD53、IRQ 屏蔽 `HIMR.RX_REQUEST` 并在 worker 排空 FIFO 后恢复，消除 `ksdioirqd` 忙等/中断风暴；实板 UDP 约 29/25 Mbps 0% 丢包、TCP 约 24/20–22 Mbps，`rx drop=0`。另已整理 vendor v5.15.6 8188F/RTL8189FS 源码参考文档 `docs/vendor-v5.15.6-reference.md`。后续工作为省电、LED/电源管理及更多客户端长稳等优化项。
+当前状态：M0–M8、M9（AP 吞吐修复）及 SDIO RX 路径优化已完成。仓库已包含 Out-of-Tree 构建骨架、SDIO 寄存器读写、上电/下电序列、固件下载、eFuse 解析、MAC/BB/RF 初始化、LLT/队列初始化、`mac80211` 注册、RX 路径、TX 路径、STA/AP 模式、硬件 CAM 加密、M7 稳定性/性能清理验证、AMPDU 聚合与硬件 TX report，以及 M9 AP 吞吐修复。M9 改用 mac80211 `minstrel_ht` 软件速率控制、修复 TX 描述符 `DISABLE_FB`/`RATE_ID`/`SGI`、SDIO TX 多帧聚合、EDCA AIFS 时间编码、`RX0_REQ_LEN` 低字节为 0 的读法、C2H 描述符解析与 RX 中断屏蔽问题；移除 AP 丢包偏高的 `TX_AMSDU`/`SUPPORT_FAST_XMIT` 能力。实板 AP 模式 WPA2-CCMP 双向 TCP 约 14–27 Mbps、UDP 约 22 Mbps 0% 丢包，RX 无丢帧；STA/AP WPA2、DHCP、硬件加解密、GTK rekey、双客户端并发、60 秒长稳、20 次加载/卸载、15 次连续扫描、BA 会话与 C2H TX report 匹配均验证通过，无 WARN/oops，编译无 warning，`checkpatch.pl` 通过。测试记录见 `docs/m7-test-report.md`、`docs/m8-test-report.md` 与 `docs/m9-test-report.md`；2026-12-22 完成 SDIO RX 路径优化：`HISR`+`RX0_REQ_LEN` 单次 8 字节 CMD53、`RX0_REQ_LEN` 4 字节 CMD53、IRQ 屏蔽 `HIMR.RX_REQUEST` 并在 worker 排空 FIFO 后恢复，消除 `ksdioirqd` 忙等/中断风暴；实板 UDP 约 29/25 Mbps 0% 丢包、TCP 约 24/20–22 Mbps，`rx drop=0`。另已整理 vendor v5.15.6 8188F/RTL8189FS 源码参考文档 `docs/vendor-v5.15.6-reference.md`。2026-12-23 决策：P0-1 从方案 1（固件 RA）切换为方案 2（mac80211 软件 RC + 真实 TX status），当前代码仍为方案 1，实施计划见 `docs/software-rate-control-plan.md`。后续工作为省电、LED/电源管理及更多客户端长稳等优化项。
 
 ---
 

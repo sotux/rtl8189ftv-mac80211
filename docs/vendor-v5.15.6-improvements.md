@@ -3,8 +3,8 @@
 > 日期：2026-12-22  
 > 参考源码：`$HOME/projects/rtl8189fs/rtl8189FS_linux_v5.15.6-11-g51d21ab4e.20230207`  
 > 当前驱动：`rtl8189ftv-mac80211`（行号基于当前工作区，HEAD `df0d132` 之后的工作区代码）  
-> 状态：**按本文逐项修复中**。P0-1 已实现并实板验证。  
-> 关联文档：[vendor-v5.15.6-reference.md](./vendor-v5.15.6-reference.md)、[implementation-plan.md](./implementation-plan.md)、[M9 测试报告](./m9-test-report.md)。
+> 状态：**按本文逐项修复中**。P0-1 已按方案 1（固件 RA）实现并实板验证；2026-12-23 决定切换为方案 2（mac80211 软件速率控制 + 真实 TX status），实施计划见 [software-rate-control-plan.md](./software-rate-control-plan.md)。
+> 关联文档：[vendor-v5.15.6-reference.md](./vendor-v5.15.6-reference.md)、[implementation-plan.md](./implementation-plan.md)、[M9 测试报告](./m9-test-report.md)、[软件速率控制实施计划](./software-rate-control-plan.md)。
 
 本文档记录将本驱动的 TX/RX、速率控制、信道/功率、校准与 survey 实现同 Realtek v5.15.6 对照后发现的缺陷、性能改进点和“已核对无需改动”的项目，作为后续修复和实板验证的顺序依据。
 
@@ -92,6 +92,13 @@
 - 根因：冷启动时固件 C2H TX report 的 `payload[6]` 未严格回显当前描述符 SW_DEFINE，驱动只按 ID 匹配导致所有报告 `unmatched` 并 200ms 超时，mac80211 把认证/关联响应判为未 ACK，hostapd 重试并拒绝 Class 3 帧。
 - 修正：`rtl8189ftv_tx_report_c2h()` 先按 report ID 精确匹配，未命中时回退匹配最早到期的 pending slot（与 vendor 不校验 `seq_no`、单 outstanding 的语义兼容）。
 - 实板验证：冷启动 `debug=0` 下 hostapd 正常完成 authenticated/associated/EAPOL-4WAY-HS-COMPLETED，`iw station dump` 显示关联成功且 RA report 更新 TX rate，无 WARN/oops。
+
+**P0-1 方案切换（2026-12-23）：从方案 1（固件 RA）切换到方案 2（mac80211 软件 RC + 真实 TX status）**
+
+- 2026-12-23 复测确认固件 RA 仍是 board→host 的主要瓶颈：HT20 信道 6 下固件 RA 约 10.7 Mbps（host 接收仅 MCS3 26 Mbps），而临时固定 MCS7、`DISABLE_FB=1` 可达 24.8 Mbps、接收端 0% 丢包；固定 MCS5 为 20.7 Mbps。
+- 因此 P0-1 改用**方案 2**：移除 `HAS_RATE_CONTROL`，恢复 `minstrel_ht`；按 `info->control.rates[0]` 填写 `USE_DRIVER_RATE`/`TX_RATE`/`DATA_BW`/`DATA_SHORT`/`RATE_ID`；H2C `0x40` 改回 `DISPT|DISRA` 并去掉 `init_ra_lv`；关闭 C2H `0x0C` 对 station 速率的覆盖；为单播数据启用真实 TX status（CCX `0x03` report 成功/失败，禁止 SDIO 写完后乐观 ACK）。
+- 阶段 1 先关闭 TX A-MPDU，避免 `ampdu_len`/`ampdu_ack_len` 无真实 BlockAck 状态；阶段 2 再调查 BA/BlockAck 状态或确认长期关闭 TX A-MPDU。详细步骤、测试矩阵与验收标准见 [software-rate-control-plan.md](./software-rate-control-plan.md)。
+- 当前代码（`466d730`）仍是方案 1，以上为待实施状态；P0-2/P0-3/P0-4 修复保持不变。
 
 ### P0-2 RX 长度上限与 `IEEE80211_HT_CAP_MAX_AMSDU` 矛盾
 
