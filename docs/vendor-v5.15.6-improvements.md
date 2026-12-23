@@ -96,6 +96,11 @@
 - 在未验证 A-MSDU 支持前移除 `IEEE80211_HT_CAP_MAX_AMSDU`，但要注意：去掉该位只是从 7935 降到 3839，仍需允许 3839 字节 A-MSDU 或明确对端不会发送 A-MSDU。
 - 重新测试 AP/STA 的 TCP/UDP 吞吐与 `rx_bad_len` 统计。
 
+**完成情况（P0-2，已实板验证）**
+
+- 将 `rtl8189ftv_rx_submit_frame()` 的长度上限从 `IEEE80211_MAX_FRAME_LEN` 提高到 `IEEE80211_MAX_MPDU_LEN_HT_7935 + 64`，与声明的 `IEEE80211_HT_CAP_MAX_AMSDU` 对齐。
+- 实板验证 host→board iperf3 约 36 Mbps，`rx stop` 中 `bad_len=0`、`drop=0`，无 WARN/oops。
+
 ### P0-3 TX report 超时把失败当成功；report ID 位宽需对齐
 
 **现状**

@@ -10,6 +10,8 @@
 #include "rtl8189ftv.h"
 #include "rtl8189ftv_sdio.h"
 #include "rtl8189ftv_rx.h"
+
+#define RTL8189FTV_RX_MAX_FRAME_LEN	(IEEE80211_MAX_MPDU_LEN_HT_7935 + 64)
 #include "rtl8189ftv_tx.h"
 
 #define RTL8189FTV_REG_TRXDMA_CTRL		0x010c
@@ -206,7 +208,7 @@ static void rtl8189ftv_rx_submit_frame(struct rtl8189ftv_dev *rtl,
 	struct ieee80211_channel *chan;
 	struct sk_buff *skb;
 
-	if (pkt_len < 14 || pkt_len > IEEE80211_MAX_FRAME_LEN) {
+	if (pkt_len < 14 || pkt_len > RTL8189FTV_RX_MAX_FRAME_LEN) {
 		rtl->rx_dropped++;
 		rtl->rx_bad_len++;
 		return;
