@@ -741,6 +741,22 @@ static void rtl8189ftv_tx_drop_batch(struct rtl8189ftv_dev *rtl,
 	}
 }
 
+static void rtl8189ftv_tx_wait_bcn_valid(struct rtl8189ftv_dev *rtl)
+{
+	u8 val;
+	int ret, i;
+
+	for (i = 0; i < 300; i++) {
+		usleep_range(50, 100);
+		ret = rtl8189ftv_sdio_read8(rtl,
+					    RTL8189FTV_REG_TDECTRL + 2, &val);
+		if (ret || (val & (RTL8189FTV_BCN_VALID >> 16)))
+			return;
+	}
+	if (READ_ONCE(rtl->tx_enabled))
+		dev_warn_ratelimited(rtl->dev, "beacon valid timeout\n");
+}
+
 static void rtl8189ftv_tx_work(struct work_struct *work)
 {
 	struct rtl8189ftv_dev *rtl = container_of(to_delayed_work(work),
@@ -890,6 +906,9 @@ static void rtl8189ftv_tx_work(struct work_struct *work)
 		rtl->tx_batches++;
 		rtl->tx_packets += k_send;
 		rtl->tx_bytes += total_payload;
+
+		if (b.qsel == RTL8189FTV_QUEUE_BEACON)
+			rtl8189ftv_tx_wait_bcn_valid(rtl);
 
 		if (rtl8189ftv_debug & RTL8189FTV_DEBUG_TX)
 			dev_info(rtl->dev,
@@ -1279,7 +1298,7 @@ static void rtl8189ftv_tx_beacon_work(struct work_struct *work)
 	struct ieee80211_vif *vif = READ_ONCE(rtl->vif);
 	struct sk_buff *skb;
 	u8 val;
-	int ret, i;
+	int ret;
 
 	if (!vif || vif->type != NL80211_IFTYPE_AP ||
 	    !READ_ONCE(rtl->tx_enabled) || !vif->bss_conf.enable_beacon)
@@ -1313,17 +1332,6 @@ static void rtl8189ftv_tx_beacon_work(struct work_struct *work)
 		goto drop;
 
 	rtl8189ftv_tx_handler(rtl->hw, NULL, skb);
-
-	for (i = 0; i < 300; i++) {
-		usleep_range(50, 100);
-		ret = rtl8189ftv_sdio_read8(rtl,
-					    RTL8189FTV_REG_TDECTRL + 2, &val);
-		if (ret || (val & (RTL8189FTV_BCN_VALID >> 16)))
-			break;
-	}
-	if (i == 300 && READ_ONCE(rtl->tx_enabled))
-		dev_warn_ratelimited(rtl->dev,
-				     "beacon valid timeout\n");
 	return;
 
 drop:

@@ -162,6 +162,11 @@ for (i = 0; i < 300; i++) {
 - 或改用单独的 delayed work 在发送后延迟检查，避免在 `beacon_work` 内直接假定发送已发生；
 - 测试 AP 启动、Beacon 更新、CSA 和 `wifi reload` 时是否仍出现超时日志。
 
+**完成情况（P0-4，已实板验证）**
+
+- 将 `BCN_VALID` 轮询从 `rtl8189ftv_tx_beacon_work()` 移到 `tx_work()` 中实际完成 Beacon SDIO 写入之后，新增 `rtl8189ftv_tx_wait_bcn_valid()`。
+- 实板多次 `wifi down`/`wifi up` 循环及客户端重连后，无 `beacon valid timeout`、无 WARN/oops，A-MPDU 正常。
+
 ---
 
 ## 3. P1：性能与稳定性改进
