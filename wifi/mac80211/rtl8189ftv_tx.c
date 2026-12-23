@@ -628,20 +628,23 @@ static bool rtl8189ftv_tx_report_track(struct rtl8189ftv_dev *rtl,
 	return true;
 }
 
-static void rtl8189ftv_tx_report_cancel(struct rtl8189ftv_dev *rtl,
+static bool rtl8189ftv_tx_report_cancel(struct rtl8189ftv_dev *rtl,
 					struct sk_buff *skb)
 {
 	unsigned long flags;
+	bool found = false;
 	int i;
 
 	spin_lock_irqsave(&rtl->tx_report_lock, flags);
 	for (i = 0; i < RTL8189FTV_TX_REPORT_SLOTS; i++) {
 		if (rtl->tx_report_slots[i].skb == skb) {
 			rtl->tx_report_slots[i].skb = NULL;
+			found = true;
 			break;
 		}
 	}
 	spin_unlock_irqrestore(&rtl->tx_report_lock, flags);
+	return found;
 }
 
 static void rtl8189ftv_tx_report_work(struct work_struct *work)
@@ -858,7 +861,7 @@ static void rtl8189ftv_tx_work(struct work_struct *work)
 		struct rtl8189ftv_tx_desc *desc;
 		u32 avail_pages, dword2, dword6, offset, total_len;
 		u32 total_pages, total_payload = 0, write_len;
-		u16 report_id = 0;
+		u16 report_id = 0, track_ampdu_len = 0;
 		u8 device_id, pg_idx;
 		bool copy_err = false, report_pending = false;
 		bool report_tracked = false, probe = false;
@@ -994,11 +997,7 @@ static void rtl8189ftv_tx_work(struct work_struct *work)
 		if (k_send == 1 && (dword2 & RTL8189FTV_TX_DESC_SPE_RPT)) {
 			report_id = dword6 & 0xff;
 			report_pending = true;
-			report_tracked =
-				rtl8189ftv_tx_report_track(rtl, skb, report_id,
-							   0);
-			if (!report_tracked)
-				rtl->tx_report_no_slot++;
+			report_skb = skb;
 		} else if (probe) {
 			struct sk_buff *probe_skb = skb_peek_tail(&batch);
 			u32 off = 0;
@@ -1006,10 +1005,10 @@ static void rtl8189ftv_tx_work(struct work_struct *work)
 
 			if (!id)
 				id = 1;
-			if (!rtl8189ftv_tx_report_track(rtl, probe_skb, id,
-							k_send)) {
-				rtl->tx_report_no_slot++;
-			} else {
+			report_id = id;
+			report_skb = probe_skb;
+			track_ampdu_len = k_send;
+			{
 				u32 probe_off = ampdu_batch ? 0 :
 					(k_send > 1 ?
 					 ALIGN(b.prefix_len[k_send - 1], 8) : 0);
@@ -1033,10 +1032,32 @@ static void rtl8189ftv_tx_work(struct work_struct *work)
 					off = ALIGN(off + le16_to_cpu(probe_desc->pkt_size) +
 						    RTL8189FTV_TX_DESC_SIZE, 8);
 				}
-				report_skb = probe_skb;
+			}
+		}
+		if (report_skb) {
+			/*
+			 * Detach before the SDIO write: the C2H handler may
+			 * complete and free this skb while tx_work still runs,
+			 * and it must not remain linked in the local batch.
+			 */
+			__skb_unlink(report_skb, &batch);
+			if (rtl8189ftv_tx_report_track(rtl, report_skb,
+						       report_id,
+						       track_ampdu_len)) {
 				report_tracked = true;
-				rtl->tx_sample_ns = ktime_get_ns();
-				rtl->tx_report_frames++;
+				if (!report_pending) {
+					rtl->tx_sample_ns = ktime_get_ns();
+					rtl->tx_report_frames++;
+				}
+			} else {
+				rtl->tx_report_no_slot++;
+				if (report_pending)
+					rtl8189ftv_tx_complete(rtl, report_skb,
+							       false);
+				else
+					ieee80211_free_txskb(rtl->hw,
+							     report_skb);
+				report_skb = NULL;
 			}
 		}
 		ret = rtl8189ftv_sdio_write_tx_fifo(rtl, device_id,
@@ -1044,11 +1065,13 @@ static void rtl8189ftv_tx_work(struct work_struct *work)
 						    total_len);
 		if (ret) {
 			if (report_tracked) {
-				if (report_skb)
-					rtl8189ftv_tx_report_cancel(rtl,
-								    report_skb);
-				else if (report_pending)
-					rtl8189ftv_tx_report_cancel(rtl, skb);
+				if (rtl8189ftv_tx_report_cancel(rtl,
+								report_skb))
+					__skb_queue_head(&batch,
+							 report_skb);
+				report_tracked = false;
+			} else if (report_skb) {
+				__skb_queue_head(&batch, report_skb);
 			}
 			rtl->tx_errors++;
 			rtl->tx_free_pg[0] = 0;
@@ -1081,20 +1104,6 @@ static void rtl8189ftv_tx_work(struct work_struct *work)
 		while ((skb = __skb_dequeue(&batch))) {
 			struct rtl8189ftv_tx_desc *skb_desc;
 
-			if (report_pending) {
-				report_pending = false;
-				if (report_tracked) {
-					report_tracked = false;
-					continue;
-				}
-				rtl8189ftv_tx_complete(rtl, skb, false);
-				continue;
-			}
-			if (report_skb && skb == report_skb) {
-				report_skb = NULL;
-				report_tracked = false;
-				continue;
-			}
 			if (!rtl8189ftv_tx_batchable_qsel(b.qsel)) {
 				rtl8189ftv_tx_complete(rtl, skb, true);
 				continue;

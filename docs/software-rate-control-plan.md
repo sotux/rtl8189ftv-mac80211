@@ -334,3 +334,9 @@ iw dev "$ap" survey dump | sed -n '/2437 MHz/,+4p'
   - host→board UDP：sender/receiver 86.4/86.3 Mbps；TCP：sender/receiver 73.5/69.5 Mbps；
   - `tx stop`：`ampdu=155767/155843`，`retries=0`，`drop=0`，`err=0`；`tx report`：`frames=1796 events=1627 fail=0 timeouts=169 unmatched=43 no_slot=0`；RX `drop=0`，无 WARN/oops。
 - 构建注意：需使用 OpenWrt 正在使用的 `linux-sunxi_cortexa53/linux-6.12.122` 与对应 `symvers/mac80211.symvers`，并加 `CONFIG_DEBUG_INFO_BTF_MODULES=` 关闭 BTF 校验，否则板端加载模块会因 BTF 校验失败；`make` 无 warning，`checkpatch.pl --no-tree` 0 errors/0 warnings。
+
+### 8.5 TX report 生命周期修复与 AMPDU retry 位核对（2026-12-23）
+
+- **修复 TX report 与 tx_work 的 use-after-free 竞态**：压力测试在 `rtl8189ftv_tx_work()` 的 `__skb_dequeue(&batch)` 发生内核 Oops（写 NULL+8，`panic_on_oops=1` 后看门狗/panic 重启）。原因是采样/管理帧 `report_skb` 在写入 SDIO 前已登记到 report slot，但 skb 仍挂在本地 `batch` 链表；C2H handler 在另一个 worker 上下文收到 report 后调用 `rtl8189ftv_tx_complete_ex()` 释放该 skb，随后 `tx_work` 再遍历本地 batch 时链表已被破坏。修复：登记 report slot 前先 `__skb_unlink()` 将 `report_skb` 从本地 batch 摘除，由 C2H handler 独占其生命周期；SDIO 写失败时 `rtl8189ftv_tx_report_cancel()` 返回是否真正移除了 slot，仅在仍持有 skb 时重新入队 drop，避免触碰已被 report 释放的 skb。修复后 30 s 200M UDP + 15 s TCP 压力测试稳定，无 Oops。
+- **`FWHW_TXQ_CTRL` bit7（`EN_AMPDU_RTY_NEW`）核对**：原厂 8188F SDIO 初始化顺序是先由 `_InitRetryFunction()` 置 bit7，随后立即由 `_InitBurstPktLen_8188FS()` 清 bit7，因此驱动保留清零与厂商最终状态一致。实板 A/B：置 bit7 后 20 s UDP 从 ~50.8/0% 丢包降到 ~38.2/8.3% 丢包、TCP receiver 从 ~47.7 降到 ~32.8 Mbps；保持清零。
+- 当前 2.4 GHz 环境（其它 AP 干扰）实测 HT40 MCS7 40MHz SGI：板端 TX UDP ~50–58 Mbps（0–0.4% 丢包）、TCP receiver ~44–48 Mbps；同期 host→board UDP ~59 Mbps、TCP receiver ~53 Mbps，环境吞吐上限整体低于此前约 73/63 Mbps 的干净环境。
