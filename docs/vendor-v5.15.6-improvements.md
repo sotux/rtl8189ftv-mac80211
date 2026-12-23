@@ -233,6 +233,12 @@ rtl8189ftv_survey_finish_clm(rtl, 0);
 - 避免在 `get_survey()` 中长时间阻塞；
 - 可提升 OpenWrt ACS 和 802.11k 邻居报告准确性。
 
+**完成情况（P1-3，已实板验证）**
+
+- `survey_channel_leave()` 的 CLM 收尾增加 `RTL8189FTV_CLM_LEAVE_WAIT_MS`（20 ms）短等待，减少快速换信道时丢失 busy 样本。
+- `survey_entry` 新增 `busy_ns`，每次有效 CLM 结果按 4 us 单位累计 busy 时间；`survey_get()` 返回累计 `time_busy`，并把 `idx == 0` 的路径改为非阻塞收尾/重启 CLM，避免长时间阻塞。
+- 实板 `iw dev phyX-ap0 survey dump` 可看到 `channel active time` / `channel busy time` / `noise`，无 WARN/oops。
+
 ### P1-4 RX A-MPDU/A-MSDU 状态字段不完整
 
 `wifi/mac80211/rtl8189ftv_rx.c:153` 只解析了部分 RX descriptor 字段，没有使用 `QOS`/`AMSDU` 标志，也没有设置：

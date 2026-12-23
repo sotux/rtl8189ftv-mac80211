@@ -28,6 +28,7 @@
 
 #define RTL8189FTV_CLM_PERIOD_MS	16
 #define RTL8189FTV_CLM_WAIT_MS		60
+#define RTL8189FTV_CLM_LEAVE_WAIT_MS	20
 #define RTL8189FTV_MS_TO_4US		250
 
 /*
@@ -171,6 +172,7 @@ static void rtl8189ftv_survey_finish_clm(struct rtl8189ftv_dev *rtl,
 		struct rtl8189ftv_survey_entry *entry =
 			&rtl->survey[rtl->survey_clm_channel];
 
+		entry->busy_ns += (u64)result * 4000ULL;
 		entry->busy_pct = DIV_ROUND_CLOSEST(result * 100,
 						    rtl->survey_clm_period);
 		entry->busy_pct = min_t(u8, entry->busy_pct, 100);
@@ -269,7 +271,7 @@ void rtl8189ftv_survey_channel_leave(struct rtl8189ftv_dev *rtl)
 		return;
 
 	rtl8189ftv_survey_account(rtl);
-	rtl8189ftv_survey_finish_clm(rtl, 0);
+	rtl8189ftv_survey_finish_clm(rtl, RTL8189FTV_CLM_LEAVE_WAIT_MS);
 	if (rtl->survey_channel)
 		rtl8189ftv_survey_measure_noise(rtl, rtl->survey_channel);
 	rtl->survey_channel = 0;
@@ -309,13 +311,14 @@ int rtl8189ftv_survey_get(struct ieee80211_hw *hw, int idx,
 
 	if (idx == 0) {
 		rtl8189ftv_survey_account(rtl);
-		if (!rtl->survey_clm_active && rtl->survey_channel)
-			rtl8189ftv_survey_start_clm(rtl,
-						    rtl->survey_channel);
-		rtl8189ftv_survey_finish_clm(rtl, RTL8189FTV_CLM_WAIT_MS);
-		if (rtl->survey_channel)
+		if (rtl->survey_channel) {
+			rtl8189ftv_survey_finish_clm(rtl, 0);
+			if (!rtl->survey_clm_active)
+				rtl8189ftv_survey_start_clm(rtl,
+							   rtl->survey_channel);
 			rtl8189ftv_survey_measure_noise(rtl,
 							rtl->survey_channel);
+		}
 	}
 
 	chan = &band->channels[idx];
@@ -329,8 +332,8 @@ int rtl8189ftv_survey_get(struct ieee80211_hw *hw, int idx,
 		survey->time = div_u64(entry->time_ns, NSEC_PER_MSEC);
 		if (entry->busy_valid) {
 			survey->filled |= SURVEY_INFO_TIME_BUSY;
-			survey->time_busy = div_u64(survey->time *
-						    entry->busy_pct, 100);
+			survey->time_busy = div_u64(entry->busy_ns,
+						   NSEC_PER_MSEC);
 			if (survey->time_busy > survey->time)
 				survey->time_busy = survey->time;
 		}

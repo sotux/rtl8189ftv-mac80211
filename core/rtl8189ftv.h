@@ -93,6 +93,7 @@ struct rtl8189ftv_sta {
 
 struct rtl8189ftv_survey_entry {
 	u64 time_ns;
+	u64 busy_ns;
 	u8 busy_pct;
 	s8 noise;
 	bool busy_valid;
