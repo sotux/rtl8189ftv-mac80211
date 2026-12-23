@@ -90,6 +90,7 @@ struct rtl8189ftv_sta {
 	u8 macid;
 	u8 rate_id;
 	unsigned long tid_tx_operational;
+	bool non_ht_counted;
 };
 
 struct rtl8189ftv_survey_entry {
@@ -103,6 +104,7 @@ struct rtl8189ftv_survey_entry {
 struct rtl8189ftv_tx_report_slot {
 	struct sk_buff *skb;
 	u16 id;
+	u16 ampdu_len;
 	unsigned long deadline;
 	bool req_status;
 };
@@ -154,6 +156,7 @@ struct rtl8189ftv_dev {
 	u8 bmc_key_idx;
 	u8 bssid[ETH_ALEN];
 	u16 sta_addr_valid;
+	u8 non_ht_sta_count;
 	u8 sta_addr[RTL8189FTV_STA_SLOTS][ETH_ALEN];
 	u8 slot_time;
 	u8 edca_aifsn[4];

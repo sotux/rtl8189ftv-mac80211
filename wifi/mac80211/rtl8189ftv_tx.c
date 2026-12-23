@@ -417,8 +417,9 @@ static int rtl8189ftv_tx_prepare(struct rtl8189ftv_dev *rtl,
 		if (is_ht)
 			dword5 |= (u32)subchannel <<
 				  RTL8189FTV_TX_DESC_RTS_SC_SHIFT;
-	} else if (tx_info->control.use_cts_prot ||
-		   (vif && vif->bss_conf.use_cts_prot)) {
+	} else if ((tx_info->control.use_cts_prot ||
+		    (vif && vif->bss_conf.use_cts_prot)) &&
+		   (!is_ht || READ_ONCE(rtl->non_ht_sta_count))) {
 		dword3 |= RTL8189FTV_TX_DESC_CTS_SELF_ENABLE;
 		dword4 |= RTL8189FTV_TX_RATE_24M <<
 			  RTL8189FTV_TX_DESC_RTS_RATE_SHIFT;
@@ -462,8 +463,9 @@ static int rtl8189ftv_tx_prepare(struct rtl8189ftv_dev *rtl,
 	return 0;
 }
 
-static void rtl8189ftv_tx_complete(struct rtl8189ftv_dev *rtl,
-				   struct sk_buff *skb, bool ack)
+static void rtl8189ftv_tx_complete_ex(struct rtl8189ftv_dev *rtl,
+				      struct sk_buff *skb, bool ack,
+				      u16 ampdu_len)
 {
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 	bool no_ack = info->flags & IEEE80211_TX_CTL_NO_ACK;
@@ -512,7 +514,12 @@ static void rtl8189ftv_tx_complete(struct rtl8189ftv_dev *rtl,
 	else
 		info->flags &= ~IEEE80211_TX_STAT_ACK;
 	info->flags &= ~IEEE80211_TX_STAT_AMPDU_NO_BACK;
-	if (info->flags & IEEE80211_TX_CTL_AMPDU) {
+	if (ampdu_len > 1) {
+		info->flags |= IEEE80211_TX_STAT_AMPDU;
+		info->status.ampdu_len = ampdu_len;
+		info->status.ampdu_ack_len =
+			(ack && !no_ack) ? ampdu_len : 0;
+	} else if (info->flags & IEEE80211_TX_CTL_AMPDU) {
 		info->flags |= IEEE80211_TX_STAT_AMPDU;
 		info->status.ampdu_len = 1;
 		info->status.ampdu_ack_len = (ack && !no_ack) ? 1 : 0;
@@ -521,6 +528,12 @@ static void rtl8189ftv_tx_complete(struct rtl8189ftv_dev *rtl,
 	}
 
 	ieee80211_tx_status_irqsafe(rtl->hw, skb);
+}
+
+static void rtl8189ftv_tx_complete(struct rtl8189ftv_dev *rtl,
+				   struct sk_buff *skb, bool ack)
+{
+	rtl8189ftv_tx_complete_ex(rtl, skb, ack, 0);
 }
 
 static int rtl8189ftv_tx_refresh_pages(struct rtl8189ftv_dev *rtl)
@@ -581,7 +594,8 @@ static void rtl8189ftv_tx_consume_pages(struct rtl8189ftv_dev *rtl,
 }
 
 static bool rtl8189ftv_tx_report_track(struct rtl8189ftv_dev *rtl,
-				       struct sk_buff *skb, u16 id)
+				       struct sk_buff *skb, u16 id,
+				       u16 ampdu_len)
 {
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 	unsigned long flags;
@@ -596,6 +610,7 @@ static bool rtl8189ftv_tx_report_track(struct rtl8189ftv_dev *rtl,
 			continue;
 		slot->skb = skb;
 		slot->id = id;
+		slot->ampdu_len = ampdu_len;
 		slot->req_status =
 			!!(info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS);
 		slot->deadline = jiffies +
@@ -718,7 +733,7 @@ static int rtl8189ftv_tx_scan_batch(struct rtl8189ftv_dev *rtl,
 	u32 dword1, dword2, dword4, dword5, len = 0, pages = 0;
 	u32 rate_key, first_rate_key;
 	u8 qsel, macid, bmc;
-	bool batchable;
+	bool batchable, agg;
 
 	memset(batch, 0, sizeof(*batch));
 
@@ -742,8 +757,9 @@ static int rtl8189ftv_tx_scan_batch(struct rtl8189ftv_dev *rtl,
 	batch->qsel = qsel;
 	batch->macid = macid;
 
+	agg = dword2 & RTL8189FTV_TX_DESC_AGG_ENABLE;
 	batchable = !(dword2 & RTL8189FTV_TX_DESC_SPE_RPT) &&
-		    rtl8189ftv_tx_batchable_qsel(qsel);
+		    rtl8189ftv_tx_batchable_qsel(qsel) && agg;
 	if (!batchable) {
 		batch->count = 1;
 		batch->prefix_len[1] = first->len;
@@ -767,7 +783,8 @@ static int rtl8189ftv_tx_scan_batch(struct rtl8189ftv_dev *rtl,
 		    (dword1 & 0x7f) != macid ||
 		    (desc->flags & RTL8189FTV_TX_DESC_FLAG_BMC) != bmc ||
 		    rate_key != first_rate_key ||
-		    (dword2 & RTL8189FTV_TX_DESC_SPE_RPT))
+		    (dword2 & RTL8189FTV_TX_DESC_SPE_RPT) ||
+		    !(dword2 & RTL8189FTV_TX_DESC_AGG_ENABLE))
 			break;
 
 		if (batch->count) {
@@ -859,15 +876,25 @@ static void rtl8189ftv_tx_work(struct work_struct *work)
 			struct rtl8189ftv_tx_desc *first_desc =
 				(struct rtl8189ftv_tx_desc *)b.head->data;
 			u32 first_dword2 = le32_to_cpu(first_desc->dword2);
+			u32 first_dword4 = le32_to_cpu(first_desc->dword4);
+			u32 first_dword5 = le32_to_cpu(first_desc->dword5);
+			u32 sample_ms = RTL8189FTV_TX_REPORT_SAMPLE_MS;
+			bool top_rate;
 
 			ampdu_batch = !!(first_dword2 &
 					 RTL8189FTV_TX_DESC_AGG_ENABLE);
+			top_rate = (first_dword4 & 0x7f) ==
+					   RTL8189FTV_TX_RATE_MCS7 &&
+				   (first_dword5 &
+				    RTL8189FTV_TX_DESC_DATA_SHORT) &&
+				   (!rtl8189ftv_tx_is_ht40(rtl) ||
+				    (first_dword5 & BIT(5)));
+			if (ampdu_batch && !top_rate)
+				sample_ms = 2;
 			if (!(first_desc->flags & RTL8189FTV_TX_DESC_FLAG_BMC) &&
 			    !(first_dword2 & RTL8189FTV_TX_DESC_SPE_RPT) &&
-			    (ampdu_batch ||
-			     (s64)(ktime_get_ns() - rtl->tx_sample_ns) >=
-				     RTL8189FTV_TX_REPORT_SAMPLE_MS *
-					     NSEC_PER_MSEC))
+			    (s64)(ktime_get_ns() - rtl->tx_sample_ns) >=
+				    sample_ms * NSEC_PER_MSEC)
 				probe = true;
 		}
 
@@ -968,7 +995,8 @@ static void rtl8189ftv_tx_work(struct work_struct *work)
 			report_id = dword6 & 0xff;
 			report_pending = true;
 			report_tracked =
-				rtl8189ftv_tx_report_track(rtl, skb, report_id);
+				rtl8189ftv_tx_report_track(rtl, skb, report_id,
+							   0);
 			if (!report_tracked)
 				rtl->tx_report_no_slot++;
 		} else if (probe) {
@@ -978,7 +1006,8 @@ static void rtl8189ftv_tx_work(struct work_struct *work)
 
 			if (!id)
 				id = 1;
-			if (!rtl8189ftv_tx_report_track(rtl, probe_skb, id)) {
+			if (!rtl8189ftv_tx_report_track(rtl, probe_skb, id,
+							k_send)) {
 				rtl->tx_report_no_slot++;
 			} else {
 				u32 probe_off = ampdu_batch ? 0 :
@@ -1595,6 +1624,7 @@ void rtl8189ftv_tx_clear_interface(struct rtl8189ftv_dev *rtl,
 	rtl->vif = NULL;
 	rtl->ht_associated = false;
 	rtl->macid_map = 0;
+	rtl->non_ht_sta_count = 0;
 	WRITE_ONCE(rtl->sta_addr_valid, 0);
 }
 
@@ -1898,6 +1928,7 @@ int rtl8189ftv_tx_sta_add(struct rtl8189ftv_dev *rtl,
 		(struct rtl8189ftv_sta *)sta->drv_priv;
 
 	sta_info->tid_tx_operational = 0;
+	sta_info->non_ht_counted = false;
 	if (vif->type == NL80211_IFTYPE_STATION) {
 		sta_info->macid = 0;
 		sta_info->rate_id = rtl->rate_id;
@@ -1928,6 +1959,11 @@ int rtl8189ftv_tx_sta_config(struct rtl8189ftv_dev *rtl,
 		return 0;
 	if (state != IEEE80211_STA_ASSOC && state != IEEE80211_STA_AUTHORIZED)
 		return 0;
+
+	if (!ht_cap->ht_supported && !sta_info->non_ht_counted) {
+		sta_info->non_ht_counted = true;
+		rtl->non_ht_sta_count++;
+	}
 
 	ramask = sta->deflink.supp_rates[0] & 0xfff;
 	ht40 = ht_cap->ht_supported &&
@@ -1960,6 +1996,11 @@ int rtl8189ftv_tx_sta_remove(struct rtl8189ftv_dev *rtl,
 	struct rtl8189ftv_sta *sta_info =
 		(struct rtl8189ftv_sta *)sta->drv_priv;
 
+	if (sta_info->non_ht_counted) {
+		sta_info->non_ht_counted = false;
+		if (rtl->non_ht_sta_count)
+			rtl->non_ht_sta_count--;
+	}
 	rtl8189ftv_tx_clear_sta_addr(rtl, sta_info->macid);
 	if (sta_info->macid) {
 		rtl8189ftv_tx_h2c_media_status(rtl, sta_info->macid, 0, false);
@@ -2062,6 +2103,7 @@ int rtl8189ftv_tx_init(struct rtl8189ftv_dev *rtl)
 	rtl->slot_time = 20;
 	rtl->rts_threshold = (u32)-1;
 	rtl->macid_map = 0;
+	rtl->non_ht_sta_count = 0;
 	rtl->sta_addr_valid = 0;
 	memset(rtl->sta_addr, 0, sizeof(rtl->sta_addr));
 	rtl->ht_associated = false;
@@ -2125,7 +2167,7 @@ void rtl8189ftv_tx_report_c2h(struct rtl8189ftv_dev *rtl, const u8 *data,
 {
 	struct sk_buff *skb = NULL;
 	const u8 *payload;
-	u16 plen, report_id = 0;
+	u16 plen, report_id = 0, ampdu_len = 0;
 	bool fail = false;
 	unsigned long flags;
 	int i;
@@ -2157,6 +2199,7 @@ void rtl8189ftv_tx_report_c2h(struct rtl8189ftv_dev *rtl, const u8 *data,
 		if (rtl->tx_report_slots[i].skb &&
 		    rtl->tx_report_slots[i].id == report_id) {
 			skb = rtl->tx_report_slots[i].skb;
+			ampdu_len = rtl->tx_report_slots[i].ampdu_len;
 			rtl->tx_report_slots[i].skb = NULL;
 			break;
 		}
@@ -2171,8 +2214,7 @@ void rtl8189ftv_tx_report_c2h(struct rtl8189ftv_dev *rtl, const u8 *data,
 		int oldest = -1;
 
 		for (i = 0; i < RTL8189FTV_TX_REPORT_SLOTS; i++) {
-			if (!rtl->tx_report_slots[i].skb ||
-			    !rtl->tx_report_slots[i].req_status)
+			if (!rtl->tx_report_slots[i].skb)
 				continue;
 			if (oldest < 0 ||
 			    time_before(rtl->tx_report_slots[i].deadline,
@@ -2181,6 +2223,7 @@ void rtl8189ftv_tx_report_c2h(struct rtl8189ftv_dev *rtl, const u8 *data,
 		}
 		if (oldest >= 0) {
 			skb = rtl->tx_report_slots[oldest].skb;
+			ampdu_len = rtl->tx_report_slots[oldest].ampdu_len;
 			rtl->tx_report_slots[oldest].skb = NULL;
 		}
 	}
@@ -2199,7 +2242,7 @@ void rtl8189ftv_tx_report_c2h(struct rtl8189ftv_dev *rtl, const u8 *data,
 			 report_id, fail, !!skb);
 
 	if (skb)
-		rtl8189ftv_tx_complete(rtl, skb, !fail);
+		rtl8189ftv_tx_complete_ex(rtl, skb, !fail, ampdu_len);
 }
 
 void rtl8189ftv_tx_stop(struct rtl8189ftv_dev *rtl)

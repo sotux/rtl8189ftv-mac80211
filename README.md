@@ -8,6 +8,8 @@
 >
 > 2026-12-22 进一步以 Realtek 2023 年 `v5.15.6`（`rtl8189FS_linux_v5.15.6-11-g51d21ab4e.20230207`）为参考同步了 SDIO 专用 MAC/BB/RF 初始化表、RF 带宽寄存器、spur/notch 校准、Beacon/Secondary CCA/MAC 寄存器、无效 eFuse 默认 TX 功率和 H2C 速率控制标志（`DISPT|DISRA`）。最新 NIC 固件已保存为仓库内 `firmware/rtl8189ftv_fw.bin`（v15.2，20874 字节），驱动优先加载 `rtlwifi/rtl8189ftv_fw.bin` 并回退 `rtlwifi/rtl8188fufw.bin`；实板 AP 验证显示固件下载成功、`survey` 正常，HT20 原始 TCP 吞吐约 22 Mbps（板→主机）/31 Mbps（主机→板）。该参考源码的详细阅读摘要（固件/eFuse/SDIO/TX-RX 描述符/PHY 校准/寄存器速查）见 [docs/vendor-v5.15.6-reference.md](./docs/vendor-v5.15.6-reference.md)。
 >
+> 2026-12-23 TX 吞吐优化：`minstrel_ht` 速率反馈改为自适应 SPE_RPT 采样（未到最高率 2 ms、稳定 MCS7+SGI+HT40/HT20 后 25 ms），整批同 report ID + `ampdu_len` 权重 status 并对固件 report 延迟/ID 错配回退；批处理仅聚合 `AGG_ENABLE=1` 且参数一致的帧；无已关联非 HT STA 时 HT 数据帧省略 CTS-to-self（legacy/管理帧和混合客户端仍保护）。HT40 信道 6 / WPA3 实板：board→host UDP 73.1 Mbps、TCP receiver 63.2 Mbps（sender 66.2），host→board UDP 86.3 Mbps、TCP receiver 69.5 Mbps，0 丢包；SDIO mmc0 50 MHz 4-bit high-speed。详见 `docs/software-rate-control-plan.md` 第 8.4 节。
+>
 > 2026-12-22 SDIO RX 路径优化：`HISR` 与 `RX0_REQ_LEN` 改为单次 8 字节 CMD53 读取，`RX0_REQ_LEN` 改为单次 4 字节 CMD53 读取（不再依赖 CMD52 低字节为 0 的 workaround）；SDIO IRQ 在调度 `rx_work` 前屏蔽 `HIMR.RX_REQUEST`，worker 排空 RX FIFO 后再恢复，避免卡 DAT1 持续有效导致 `ksdioirqd` 忙等/中断风暴。实板验证 `mmc1` 为 50 MHz 4-bit high-speed（理论 200 Mbps），HT20 MCS7 链路下 UDP 约 29/25 Mbps（0% 丢包）、TCP 约 24/20–22 Mbps，OpenWrt 页面显示的 65/72 Mbps 是 802.11 PHY 速率而非 SDIO 速率；RX `drop=0`，`checkpatch` 通过。
 >
 > 2026-12-22 HT40 与稳定性修复：

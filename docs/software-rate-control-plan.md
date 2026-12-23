@@ -292,9 +292,10 @@ iw dev "$ap" survey dump | sed -n '/2437 MHz/,+4p'
   - H2C `0x40` 使用 `DISPT|DISRA`，移除 `init_ra_lv`；
   - 删除 C2H `0x0C` 固件 RA report 路径，station 速率只由 mac80211 TX status 驱动；
   - `tx_complete()` 从 TX 描述符还原实际 rate/BW/SGI/短前导并上报 `status.rates[0]`；管理/认证/关联帧继续按 `REQ_TX_STATUS` 等待真实 CCX report；
-  - **关键修复**：TX 批处理按 `(qsel, macid, BMC, TX_RATE, BW/SGI)` 统一分组，避免把不同速率的帧放入同一个 A-MPDU；否则 minstrel 的采样帧状态会被错误归属，实测速率停在 MCS3 附近；
-  - A-MPDU 批次采样：整批 MPDU 写同一个 CCX report ID，只跟踪一个代表 MPDU；收到真实 C2H `0x03` 后将该代表 MPDU 的成功/失败作为单帧实际 status 上报；未采样 MPDU 用 `ieee80211_free_txskb()` 释放，不伪造 ACK/AMPDU 状态；超时同样不伪造失败；
-  - 非聚合数据保持 25 ms 采样兜底；报告槽位提升到 256，ID 不匹配时只允许回退到 `REQ_TX_STATUS` 管理帧，避免采样批次之间错配；
+  - **关键修复**：TX 批处理按 `(qsel, macid, BMC, TX_RATE, BW/SGI, AGG_ENABLE)` 统一分组，避免把不同速率或非聚帧混入同一个 A-MPDU；否则 minstrel 的采样帧状态会被错误归属，实测速率停在 MCS3 附近；
+  - A-MPDU 批次采样：整批 MPDU 写同一个 CCX report ID，只跟踪一个代表 MPDU；采样条件按当前速率自适应——未达到最高率（MCS7 + SGI + 对应 BW）的 A-MPDU 每 2 ms 采样一次以加速收敛，稳定在最高率后每 25 ms 采样一次以降低 SPE_RPT 开销；收到真实 C2H `0x03` 后将该代表 MPDU 的成功/失败上报，并按 `ampdu_len=k_send` 设置 `IEEE80211_TX_STAT_AMPDU`/`status.ampdu_len` 供 minstrel_ht 批量计分（固件无逐 MPDU BA bitmap 的近似）；未采样 MPDU 用 `ieee80211_free_txskb()` 释放，不伪造单帧 ACK；超时同样不伪造失败；
+  - 报告槽位 256 个；优先按 CCX report ID 精确匹配，ID 不匹配时回退到截止时间最早的 pending slot（不限管理帧），用于容忍固件 report ID 不可靠/延迟；
+  - HT 且当前无已关联非 HT STA 时不给 HT 数据帧设置 `CTS_SELF_ENABLE`（legacy/管理帧以及存在非 HT STA 时仍保留 CTS-to-self 保护），避免 hostapd 始终广播 CTS-protection 时为每个 HT A-MPDU 附加不必要的保护开销；
   - `tx_report_no_slot`/`unmatched`/`timeouts` 纳入 `debug=8` 的 `tx report` 统计；清理所有临时 timing 调试统计。
 
 ### 8.2 CCX/A-MPDU 实验结论与取舍
@@ -321,3 +322,15 @@ iw dev "$ap" survey dump | sed -n '/2437 MHz/,+4p'
 | 构建与风格 | `make -j4 W=1` 通过（仅既有 `MODULE_DESCRIPTION` 警告），`checkpatch.pl --no-tree -f` 0 errors / 0 warnings |
 
 说明：2.4 GHz 环境在不同时段波动明显，同一代码固定 MCS7/无采样时也测到过 UDP 17.6 Mbps、TCP 15.3 Mbps，以及较好的 24 Mbps；表中为最终清理版本的一次代表性结果。`tx timing` 临时统计已移除，不再输出；TX page/OQT 等待仍是后续吞吐优化点。
+
+### 8.4 后续 TX 吞吐优化（2026-12-23，HT40/WPA3 环境）
+
+- 速率反馈：将原先“每个 A-MPDU 都采样”改成了自适应采样：未达到 MCS7/SGI/HT40 时 2 ms 采样，稳定最高率后 25 ms 采样；整批同 ID + `ampdu_len` 权重上报，并对固件 report ID 延迟/错配做 pending-slot 回退。固定 MCS7、无 SPE_RPT、无 HT CTS 时实测 UDP TX 可达约 74 Mbps，证明 SPE_RPT 开销是之前 UDP TX 低至约 52 Mbps 的主要原因。
+- 聚合与保护：批处理要求每帧 `AGG_ENABLE=1` 且聚合参数一致，避免 BA 建立/拆除期间非聚帧混入；HT 帧在没有非 HT STA 时省略 CTS-to-self，实测一小时内 CTS 计数从每包一次降到仅 71 次，legacy/管理帧及多客户端混合场景仍保持保护。
+- 未保留的实验：AVAL/TQPNT 页信用中断（阈值语义/调度未达预期，UDP 反降至 35–59 Mbps）、延长 OQT/页轮询间隔到 180 µs（等待反而拉长）、关闭所有 HT CTS 之外的 EDCA TXOP 改动、增大 pending/OQT 阈值、固定 MCS7、禁用采样等均未优于当前组合，已回退。
+- 最终实板结果（Orange Pi Zero Plus，OpenWrt 25.12.7 / Linux 6.12.122，SDIO mmc0 50 MHz 4-bit high-speed，AP HT40 信道 6，WPA3-SAE，主机 `wlp2s0` 192.168.1.208，RSSI -32 dBm，MCS7 40 MHz SGI 150 Mbps）：
+  - board→host UDP（3 s warmup + 8 s，200M offered）：sender 73.2 / receiver 73.1 Mbps，0 丢包；
+  - board→host TCP（3 s warmup + 8 s）：sender 66.2 / receiver 63.2 Mbps，0 重传；
+  - host→board UDP：sender/receiver 86.4/86.3 Mbps；TCP：sender/receiver 73.5/69.5 Mbps；
+  - `tx stop`：`ampdu=155767/155843`，`retries=0`，`drop=0`，`err=0`；`tx report`：`frames=1796 events=1627 fail=0 timeouts=169 unmatched=43 no_slot=0`；RX `drop=0`，无 WARN/oops。
+- 构建注意：需使用 OpenWrt 正在使用的 `linux-sunxi_cortexa53/linux-6.12.122` 与对应 `symvers/mac80211.symvers`，并加 `CONFIG_DEBUG_INFO_BTF_MODULES=` 关闭 BTF 校验，否则板端加载模块会因 BTF 校验失败；`make` 无 warning，`checkpatch.pl --no-tree` 0 errors/0 warnings。
