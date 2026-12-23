@@ -27,7 +27,6 @@
 #define RTL8189FTV_CCX_CLM_READY	BIT(16)
 
 #define RTL8189FTV_CLM_PERIOD_MS	16
-#define RTL8189FTV_CLM_WAIT_MS		60
 #define RTL8189FTV_CLM_LEAVE_WAIT_MS	20
 #define RTL8189FTV_MS_TO_4US		250
 
@@ -76,9 +75,15 @@ static void rtl8189ftv_survey_measure_noise(struct rtl8189ftv_dev *rtl,
 		ret = rtl8189ftv_sdio_read32(rtl,
 					     RTL8189FTV_REG_NOISE_FLOOR_REPORT,
 					     &val);
-		rtl8189ftv_survey_update32(rtl,
-					   RTL8189FTV_REG_FPGA0_TX_GAIN_STAGE,
-					   BIT(25), 0);
+		if (ret) {
+			rtl8189ftv_survey_update32(rtl,
+						   RTL8189FTV_REG_FPGA0_TX_GAIN_STAGE,
+						   BIT(25), 0);
+			return;
+		}
+		ret = rtl8189ftv_survey_update32(rtl,
+						 RTL8189FTV_REG_FPGA0_TX_GAIN_STAGE,
+						 BIT(25), 0);
 		if (ret)
 			return;
 		noise_sum += (s8)(val & 0xff) / 2;
@@ -173,15 +178,17 @@ static void rtl8189ftv_survey_finish_clm(struct rtl8189ftv_dev *rtl,
 			&rtl->survey[rtl->survey_clm_channel];
 
 		entry->busy_ns += (u64)result * 4000ULL;
-		entry->busy_pct = DIV_ROUND_CLOSEST(result * 100,
-						    rtl->survey_clm_period);
-		entry->busy_pct = min_t(u8, entry->busy_pct, 100);
 		entry->busy_valid = true;
-		if (rtl8189ftv_debug & RTL8189FTV_DEBUG_SURVEY)
+		if (rtl8189ftv_debug & RTL8189FTV_DEBUG_SURVEY) {
+			u8 busy_pct = min_t(u8, DIV_ROUND_CLOSEST(result * 100,
+							 rtl->survey_clm_period),
+					    100);
+
 			dev_info(rtl->dev,
 				 "survey clm result ch=%u result=%u/%u busy=%u%%\n",
 				 rtl->survey_clm_channel, result,
-				 rtl->survey_clm_period, entry->busy_pct);
+				 rtl->survey_clm_period, busy_pct);
+		}
 	}
 }
 

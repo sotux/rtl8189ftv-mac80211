@@ -48,11 +48,15 @@ static int rtl8189ftv_cam_cmd(struct rtl8189ftv_dev *rtl, u32 cmd)
 }
 
 static int rtl8189ftv_cam_write(struct rtl8189ftv_dev *rtl, u8 idx,
-				const u8 *mac, const u8 *key_data, u16 ctrl)
+				const u8 *mac, const u8 *key_data,
+				u8 key_len, u16 ctrl)
 {
 	u32 addr = (u32)idx << RTL8189FTV_CAM_CMD_KEY_SHIFT;
+	u8 key_pad[16] = {};
 	u32 val;
 	int j, ret;
+
+	memcpy(key_pad, key_data, min_t(size_t, key_len, sizeof(key_pad)));
 
 	for (j = 7; j >= 0; j--) {
 		switch (j) {
@@ -71,9 +75,9 @@ static int rtl8189ftv_cam_write(struct rtl8189ftv_dev *rtl, u8 idx,
 		default: {
 			int i = (j - 2) * 4;
 
-			val = key_data[i] | ((u32)key_data[i + 1] << 8) |
-			      ((u32)key_data[i + 2] << 16) |
-			      ((u32)key_data[i + 3] << 24);
+			val = key_pad[i] | ((u32)key_pad[i + 1] << 8) |
+			      ((u32)key_pad[i + 2] << 16) |
+			      ((u32)key_pad[i + 3] << 24);
 			break;
 		}
 		}
@@ -203,7 +207,8 @@ int rtl8189ftv_crypto_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		if (!(key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
 			ctrl |= RTL8189FTV_CAM_CTRL_GROUP;
 
-		ret = rtl8189ftv_cam_write(rtl, idx, mac, key->key, ctrl);
+		ret = rtl8189ftv_cam_write(rtl, idx, mac, key->key,
+					   key->keylen, ctrl);
 		if (ret)
 			goto unlock;
 
@@ -214,7 +219,7 @@ int rtl8189ftv_crypto_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		break;
 	case DISABLE_KEY:
 		idx = key->hw_key_idx;
-		if (idx < 0 || idx >= RTL8189FTV_CAM_ENTRIES) {
+		if (idx >= RTL8189FTV_CAM_ENTRIES) {
 			ret = -EINVAL;
 			goto unlock;
 		}

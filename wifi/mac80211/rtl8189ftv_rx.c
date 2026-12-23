@@ -10,9 +10,9 @@
 #include "rtl8189ftv.h"
 #include "rtl8189ftv_sdio.h"
 #include "rtl8189ftv_rx.h"
+#include "rtl8189ftv_tx.h"
 
 #define RTL8189FTV_RX_MAX_FRAME_LEN	(IEEE80211_MAX_MPDU_LEN_HT_7935 + 64)
-#include "rtl8189ftv_tx.h"
 
 #define RTL8189FTV_REG_TRXDMA_CTRL		0x010c
 #define RTL8189FTV_REG_RXDMA_AGG_PG_TH		0x0280
@@ -67,7 +67,6 @@ struct rtl8189ftv_rx_desc {
 	bool icv_err;
 	u8 drvinfo_sz;
 	u8 security;
-	bool qos;
 	u8 shift;
 	bool phy_stats;
 	bool swdec;
@@ -75,11 +74,6 @@ struct rtl8189ftv_rx_desc {
 	u8 rxmcs;
 	u8 bw;
 	bool splcp;
-	bool amsdu;
-	bool mdata;
-	bool mfrag;
-	u16 seq;
-	u8 frag;
 	u32 tsfl;
 };
 
@@ -162,7 +156,6 @@ static void rtl8189ftv_rx_parse_desc(const u8 *p,
 				     struct rtl8189ftv_rx_desc *desc)
 {
 	u32 dw0 = rtl8189ftv_rx_le32(p);
-	u32 dw1 = rtl8189ftv_rx_le32(p + 4);
 	u32 dw2 = rtl8189ftv_rx_le32(p + 8);
 	u32 dw3 = rtl8189ftv_rx_le32(p + 12);
 	u32 dw4 = rtl8189ftv_rx_le32(p + 16);
@@ -180,15 +173,9 @@ static void rtl8189ftv_rx_parse_desc(const u8 *p,
 	desc->icv_err = (dw0 >> 15) & 1;
 	desc->drvinfo_sz = ((dw0 >> 16) & 0xf) * 8;
 	desc->security = (dw0 >> 20) & 0x7;
-	desc->qos = (dw0 >> 23) & 1;
 	desc->shift = (dw0 >> 24) & 0x3;
 	desc->phy_stats = (dw0 >> 26) & 1;
 	desc->swdec = (dw0 >> 27) & 1;
-	desc->amsdu = (dw1 >> 13) & 1;
-	desc->mdata = (dw1 >> 26) & 1;
-	desc->mfrag = (dw1 >> 27) & 1;
-	desc->seq = dw2 & 0xfff;
-	desc->frag = (dw2 >> 12) & 0xf;
 	desc->rxmcs = dw3 & 0x7f;
 	desc->splcp = dw4 & 1;
 	desc->bw = (dw4 >> 4) & 0x3;

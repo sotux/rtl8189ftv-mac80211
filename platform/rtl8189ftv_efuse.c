@@ -244,10 +244,9 @@ static void rtl8189ftv_efuse_select_mac(struct rtl8189ftv_dev *rtl)
 		return;
 	}
 
-	ether_addr_copy(rtl->mac_addr, efuse_mac);
 	dev_warn(rtl->dev,
 		 "invalid eFuse MAC %pM and no valid device tree MAC, using random address\n",
-		 rtl->mac_addr);
+		 efuse_mac);
 	eth_random_addr(rtl->mac_addr);
 }
 
@@ -322,6 +321,12 @@ int rtl8189ftv_efuse_read(struct rtl8189ftv_dev *rtl)
 	rtl8189ftv_efuse_parse(rtl);
 
 out:
-	rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_EFUSE_ACCESS, 0);
+	{
+		int unlock_ret = rtl8189ftv_sdio_write8(rtl,
+						     RTL8189FTV_REG_EFUSE_ACCESS, 0);
+
+		if (!ret)
+			ret = unlock_ret;
+	}
 	return ret;
 }

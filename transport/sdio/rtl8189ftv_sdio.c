@@ -199,61 +199,6 @@ int rtl8189ftv_sdio_read32(struct rtl8189ftv_dev *rtl, u32 addr, u32 *val)
 	return err;
 }
 
-int rtl8189ftv_sdio_readn(struct rtl8189ftv_dev *rtl, u32 addr, void *buf,
-			  size_t len)
-{
-	u8 device_id;
-	u16 offset;
-	u32 ftaddr;
-	u32 shift;
-	u8 *tmp;
-	int err;
-
-	if (!len)
-		return 0;
-
-	ftaddr = rtl8189ftv_sdio_map_addr(addr, &device_id, &offset);
-
-	if (rtl8189ftv_sdio_force_cmd52(rtl, device_id, offset)) {
-		sdio_claim_host(rtl->func);
-		err = rtl8189ftv_sdio_cmd52_read(rtl->func, ftaddr, buf, len);
-		sdio_release_host(rtl->func);
-		if (err)
-			dev_err(rtl->dev, "readn 0x%05x len %zu failed: %d\n",
-				addr, len, err);
-		return err;
-	}
-
-	shift = ftaddr & 0x3;
-	if (shift == 0) {
-		sdio_claim_host(rtl->func);
-		err = sdio_memcpy_fromio(rtl->func, buf, ftaddr, len);
-		sdio_release_host(rtl->func);
-		if (err)
-			dev_err(rtl->dev, "readn 0x%05x len %zu failed: %d\n",
-				addr, len, err);
-		return err;
-	}
-
-	tmp = kmalloc(shift + len, GFP_KERNEL);
-	if (!tmp)
-		return -ENOMEM;
-
-	sdio_claim_host(rtl->func);
-	err = sdio_memcpy_fromio(rtl->func, tmp, ftaddr & ~0x3U,
-				 shift + len);
-	sdio_release_host(rtl->func);
-
-	if (!err)
-		memcpy(buf, tmp + shift, len);
-	else
-		dev_err(rtl->dev, "readn 0x%05x len %zu failed: %d\n",
-			addr, len, err);
-
-	kfree(tmp);
-	return err;
-}
-
 int rtl8189ftv_sdio_write8(struct rtl8189ftv_dev *rtl, u32 addr, u8 val)
 {
 	u8 device_id;
@@ -324,42 +269,10 @@ int rtl8189ftv_sdio_write32(struct rtl8189ftv_dev *rtl, u32 addr, u32 val)
 	return err;
 }
 
-int rtl8189ftv_sdio_writen(struct rtl8189ftv_dev *rtl, u32 addr,
-			   const void *buf, size_t len)
-{
-	u8 device_id;
-	u16 offset;
-	u32 ftaddr;
-	int err;
-
-	if (!len)
-		return 0;
-
-	ftaddr = rtl8189ftv_sdio_map_addr(addr, &device_id, &offset);
-
-	if (rtl8189ftv_sdio_force_cmd52(rtl, device_id, offset) ||
-	    (ftaddr & 0x3)) {
-		sdio_claim_host(rtl->func);
-		err = rtl8189ftv_sdio_cmd52_write(rtl->func, ftaddr, buf, len);
-		sdio_release_host(rtl->func);
-	} else {
-		sdio_claim_host(rtl->func);
-		err = sdio_memcpy_toio(rtl->func, ftaddr, (void *)buf, len);
-		sdio_release_host(rtl->func);
-	}
-
-	if (err)
-		dev_err(rtl->dev, "writen 0x%05x len %zu failed: %d\n",
-			addr, len, err);
-
-	return err;
-}
-
 #define RTL8189FTV_SDIO_BLOCK_SIZE	512
-#define RTL8189FTV_SDIO_RX0FF_DEVICE_ID	7
 
-int rtl8189ftv_sdio_local_read_raw(struct rtl8189ftv_dev *rtl, u16 offset,
-				   void *buf, size_t len)
+static int rtl8189ftv_sdio_local_read_raw(struct rtl8189ftv_dev *rtl,
+					  u16 offset, void *buf, size_t len)
 {
 	u8 *p = buf;
 	int err = 0;
@@ -374,8 +287,9 @@ int rtl8189ftv_sdio_local_read_raw(struct rtl8189ftv_dev *rtl, u16 offset,
 	return 0;
 }
 
-int rtl8189ftv_sdio_local_write_raw(struct rtl8189ftv_dev *rtl, u16 offset,
-				    const void *buf, size_t len)
+static int rtl8189ftv_sdio_local_write_raw(struct rtl8189ftv_dev *rtl,
+					   u16 offset, const void *buf,
+					   size_t len)
 {
 	const u8 *p = buf;
 	int err = 0;
@@ -715,8 +629,10 @@ static void rtl8189ftv_remove(struct sdio_func *func)
 		rtl8189ftv_crypto_cleanup(rtl);
 		rtl8189ftv_tx_cleanup(rtl);
 		rtl8189ftv_rx_cleanup(rtl);
-		destroy_workqueue(rtl->wq);
-		rtl->wq = NULL;
+		if (rtl->wq) {
+			destroy_workqueue(rtl->wq);
+			rtl->wq = NULL;
+		}
 		rtl8189ftv_power_off(rtl);
 
 		sdio_set_drvdata(func, NULL);

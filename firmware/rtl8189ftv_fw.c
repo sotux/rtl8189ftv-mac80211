@@ -334,10 +334,6 @@ int rtl8189ftv_fw_download(struct rtl8189ftv_dev *rtl)
 	if (ret)
 		goto err_disable;
 
-	rtl->fw_signature = signature;
-	rtl->fw_version = version;
-	rtl->fw_subversion = subversion;
-
 	ret = rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_HMETFR, 0x0f);
 	if (ret)
 		goto err_disable;
@@ -351,10 +347,10 @@ int rtl8189ftv_fw_download(struct rtl8189ftv_dev *rtl)
 	goto out;
 
 err_disable:
-	rtl8189ftv_sdio_read8(rtl, RTL8189FTV_REG_MCUFWDL, &val);
-	rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_MCUFWDL,
-			       val & ~(RTL8189FTV_MCUFWDL_EN |
-				       RTL8189FTV_MCUFWDL_RDY));
+	if (!rtl8189ftv_sdio_read8(rtl, RTL8189FTV_REG_MCUFWDL, &val))
+		rtl8189ftv_sdio_write8(rtl, RTL8189FTV_REG_MCUFWDL,
+				       val & ~(RTL8189FTV_MCUFWDL_EN |
+					       RTL8189FTV_MCUFWDL_RDY));
 	dev_err(rtl->dev, "firmware download failed: %d\n", ret);
 out:
 	release_firmware(fw);

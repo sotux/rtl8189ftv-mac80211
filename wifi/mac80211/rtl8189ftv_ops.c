@@ -270,8 +270,9 @@ static int rtl8189ftv_ops_sta_state(struct ieee80211_hw *hw,
 	if (ret)
 		return ret;
 
-	if (new_state == IEEE80211_STA_AUTHORIZED && sta->wme) {
-		for (tid = 0; tid < 8; tid++)
+	if (new_state == IEEE80211_STA_AUTHORIZED && sta->wme &&
+	    sta->deflink.ht_cap.ht_supported) {
+		for (tid = 0; tid < IEEE80211_FIRST_TSPEC_TSID; tid++)
 			ieee80211_start_tx_ba_session(sta, tid, 0);
 	}
 	return 0;

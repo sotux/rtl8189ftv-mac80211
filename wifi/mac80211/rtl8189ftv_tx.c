@@ -69,7 +69,6 @@
 #define RTL8189FTV_H2C_MEDIA_STATUS_RPT		0x01
 #define RTL8189FTV_H2C_MACID_CFG		0x40
 #define RTL8189FTV_H2C_MACID_CFG_DISPT		BIT(6)
-#define RTL8189FTV_H2C_MACID_CFG_DISRA		BIT(7)
 #define RTL8189FTV_H2C_ROLE_STA			1
 #define RTL8189FTV_H2C_ROLE_AP			2
 
@@ -104,7 +103,6 @@
 #define RTL8189FTV_TX_DESC_SPE_RPT		BIT(19)
 #define RTL8189FTV_TX_DESC_RATE_ID_SHIFT	16
 #define RTL8189FTV_TX_DESC_RATE_ID_MASK		GENMASK(20, 16)
-#define RTL8189FTV_TX_DESC_SW_DEFINE_MASK	GENMASK(11, 0)
 #define RTL8189FTV_C2H_CCX_TX_RPT		0x03
 
 #define RTL8189FTV_TX_RATE_1M			0
@@ -877,8 +875,7 @@ static void rtl8189ftv_tx_work(struct work_struct *work)
 		dword6 = le32_to_cpu(desc->dword6);
 		skb = skb_peek(&batch);
 		if (k_send == 1 && (dword2 & RTL8189FTV_TX_DESC_SPE_RPT)) {
-			report_id = dword6 &
-				    RTL8189FTV_TX_DESC_SW_DEFINE_MASK;
+			report_id = dword6 & 0xff;
 			report_tracked =
 				rtl8189ftv_tx_report_track(rtl, skb, report_id);
 		}
@@ -1191,7 +1188,7 @@ static int rtl8189ftv_tx_set_aifs(struct rtl8189ftv_dev *rtl, u8 slot_time)
 		if (ret)
 			return ret;
 		val &= ~0xffU;
-		val |= aifsn * slot_time + sifs;
+		val |= (aifsn * slot_time + sifs) & 0xffU;
 		ret = rtl8189ftv_sdio_write32(rtl, regs[i], val);
 		if (ret)
 			return ret;
@@ -1496,6 +1493,7 @@ int rtl8189ftv_tx_bss_info(struct rtl8189ftv_dev *rtl,
 			bool ht = false;
 			bool sgi = false;
 			bool ht40 = false;
+			bool sta_found = false;
 			u8 rate_id = 0;
 
 			if (is_valid_ether_addr(vif->cfg.ap_addr)) {
@@ -1508,6 +1506,7 @@ int rtl8189ftv_tx_bss_info(struct rtl8189ftv_dev *rtl,
 			rcu_read_lock();
 			sta = ieee80211_find_sta(vif, vif->cfg.ap_addr);
 			if (sta) {
+				sta_found = true;
 				ramask = (sta->deflink.supp_rates[0] & 0xfff) |
 					 ((u32)sta->deflink.ht_cap.mcs.rx_mask[0]
 					  << 12);
@@ -1521,10 +1520,10 @@ int rtl8189ftv_tx_bss_info(struct rtl8189ftv_dev *rtl,
 					      (ht40 ? IEEE80211_HT_CAP_SGI_40 :
 						      IEEE80211_HT_CAP_SGI_20);
 				if (ramask) {
-					ramask = rtl8189ftv_tx_ht_ramask(ramask, ht,
-								 ht40);
 					rate_id = rtl8189ftv_tx_rate_id(ramask, ht,
 									ht40);
+					ramask = rtl8189ftv_tx_ht_ramask(ramask, ht,
+									 ht40);
 					((struct rtl8189ftv_sta *)sta->drv_priv)->rate_id =
 						rate_id;
 				}
@@ -1535,7 +1534,7 @@ int rtl8189ftv_tx_bss_info(struct rtl8189ftv_dev *rtl,
 			if (rtl8189ftv_debug & RTL8189FTV_DEBUG_TX)
 				dev_info(rtl->dev,
 					 "assoc sta=%d bssid=%pM ramask=0x%08x ht=%d sgi=%d\n",
-					 !!sta, vif->cfg.ap_addr, ramask, ht, sgi);
+					 sta_found, vif->cfg.ap_addr, ramask, ht, sgi);
 			if (ramask) {
 				rtl->rate_id = rate_id;
 				ret = rtl8189ftv_tx_h2c_rate_mask(rtl, 0,
@@ -1677,8 +1676,8 @@ int rtl8189ftv_tx_conf_tx(struct rtl8189ftv_dev *rtl, u16 queue,
 	}
 
 	rtl->edca_aifsn[queue] = params->aifs;
-	val = (u32)(params->aifs * (rtl->slot_time ? rtl->slot_time : 20) +
-		    rtl8189ftv_tx_sifs(rtl)) |
+	val = (u32)((params->aifs * (rtl->slot_time ? rtl->slot_time : 20) +
+		     rtl8189ftv_tx_sifs(rtl)) & 0xffU) |
 	      ((u32)fls(params->cw_min) << 8) |
 	      ((u32)fls(params->cw_max) << 12) |
 	      ((u32)params->txop << 16);
@@ -1716,6 +1715,7 @@ int rtl8189ftv_tx_sta_add(struct rtl8189ftv_dev *rtl,
 	struct rtl8189ftv_sta *sta_info =
 		(struct rtl8189ftv_sta *)sta->drv_priv;
 
+	sta_info->tid_tx_operational = 0;
 	if (vif->type == NL80211_IFTYPE_STATION) {
 		sta_info->macid = 0;
 		sta_info->rate_id = rtl->rate_id;
@@ -1754,8 +1754,8 @@ int rtl8189ftv_tx_sta_config(struct rtl8189ftv_dev *rtl,
 		sgi = ht_cap->cap & (ht40 ? IEEE80211_HT_CAP_SGI_40 :
 					    IEEE80211_HT_CAP_SGI_20);
 	}
-	ramask = rtl8189ftv_tx_ht_ramask(ramask, ht_cap->ht_supported, ht40);
 	rate_id = rtl8189ftv_tx_rate_id(ramask, ht_cap->ht_supported, ht40);
+	ramask = rtl8189ftv_tx_ht_ramask(ramask, ht_cap->ht_supported, ht40);
 	sta_info->rate_id = rate_id;
 
 	ret = rtl8189ftv_tx_h2c_media_status(rtl, sta_info->macid,
@@ -1879,6 +1879,10 @@ int rtl8189ftv_tx_init(struct rtl8189ftv_dev *rtl)
 	rtl->ht_associated = false;
 	memset(rtl->bssid, 0, sizeof(rtl->bssid));
 	rtl->vif = NULL;
+	rtl->tx_packets = 0;
+	rtl->tx_bytes = 0;
+	rtl->tx_dropped = 0;
+	rtl->tx_errors = 0;
 	rtl->tx_batches = 0;
 	rtl->tx_ampdu_frames = 0;
 	rtl->tx_credit_waits = 0;
@@ -1908,6 +1912,7 @@ void rtl8189ftv_tx_cleanup(struct rtl8189ftv_dev *rtl)
 	kfree(rtl->tx_buf);
 	rtl->tx_buf = NULL;
 	rtl->tx_buf_len = 0;
+	mutex_destroy(&rtl->h2c_mutex);
 }
 
 void rtl8189ftv_tx_start(struct rtl8189ftv_dev *rtl)

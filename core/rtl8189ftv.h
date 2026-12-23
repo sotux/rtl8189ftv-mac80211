@@ -94,7 +94,6 @@ struct rtl8189ftv_sta {
 struct rtl8189ftv_survey_entry {
 	u64 time_ns;
 	u64 busy_ns;
-	u8 busy_pct;
 	s8 noise;
 	bool busy_valid;
 	bool noise_valid;
@@ -172,9 +171,6 @@ struct rtl8189ftv_dev {
 	unsigned long tx_report_failures;
 	unsigned long tx_report_timeouts;
 	unsigned long tx_report_unmatched;
-	u16 fw_version;
-	u16 fw_subversion;
-	u16 fw_signature;
 	u8 mac_addr[ETH_ALEN];
 	u8 efuse_map[RTL8189FTV_EFUSE_MAP_LEN];
 	u8 cck_tx_power_index[6];
