@@ -128,6 +128,12 @@
 - report ID 改为 8 位，或实板打印 `payload[6..7]` 确认硬件是否确实回显高 4 位；
 - 检查 `tx_report_unmatched`、`tx_report_timeouts` 在长时间运行中是否增长。
 
+**完成情况（P0-3，已实板验证）**
+
+- `rtl8189ftv_tx_report_work()` 超时改为调用 `rtl8189ftv_tx_complete(rtl, expired[i], false)`，不再把失败报成 ACK。
+- `SW_DEFINE` 报告 ID 改为 8 位，`rtl8189ftv_tx_report_c2h()` 只读取 `payload[6]`，与厂商 `CCX_FwC2HTxRpt_8188f()` 一致。
+- 实板验证（开 `debug=8`）：`tx report: frames=16 events=16 fail=0 timeouts=0 unmatched=0`，board→host iperf3 约 25–40 Mbps，无 WARN/oops。
+
 ### P0-4 Beacon work 的 `BCN_VALID` 轮询时序不正确
 
 **现状**

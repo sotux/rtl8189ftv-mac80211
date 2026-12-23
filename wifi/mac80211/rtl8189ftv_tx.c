@@ -342,8 +342,7 @@ static int rtl8189ftv_tx_prepare(struct rtl8189ftv_dev *rtl,
 	    (tx_info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS) &&
 	    !is_bmc && !(tx_info->flags & IEEE80211_TX_CTL_NO_ACK) &&
 	    !ieee80211_is_beacon(hdr->frame_control)) {
-		u32 id = atomic_inc_return(&rtl->tx_report_seq) &
-			 RTL8189FTV_TX_DESC_SW_DEFINE_MASK;
+		u32 id = atomic_inc_return(&rtl->tx_report_seq) & 0xff;
 
 		if (!id)
 			id = 1;
@@ -606,7 +605,7 @@ static void rtl8189ftv_tx_report_work(struct work_struct *work)
 	spin_unlock_irqrestore(&rtl->tx_report_lock, flags);
 
 	for (i = 0; i < n; i++)
-		rtl8189ftv_tx_complete(rtl, expired[i], true);
+		rtl8189ftv_tx_complete(rtl, expired[i], false);
 
 	if (pending && READ_ONCE(rtl->tx_enabled))
 		queue_delayed_work(rtl->wq, &rtl->tx_report_work,
@@ -1943,10 +1942,12 @@ void rtl8189ftv_tx_report_c2h(struct rtl8189ftv_dev *rtl, const u8 *data,
 		return;
 	}
 
-	/* C2H_CCX_TX_RPT payload: byte0 flags (bit6 life/bit7 retry
-	 * over), bytes 6-7 echo SW_DEFINE (the report id).
+	/*
+	 * C2H_CCX_TX_RPT payload: byte0 flags (bit6 life/bit7 retry
+	 * over), byte6 echoes the low 8 bits of SW_DEFINE (vendor
+	 * CCX_FwC2HTxRpt_8188f only reads payload[6]).
 	 */
-	report_id = payload[6] | ((u16)(payload[7] & 0x0f) << 8);
+	report_id = payload[6];
 	fail = payload[0] & (BIT(6) | BIT(7));
 
 	spin_lock_irqsave(&rtl->tx_report_lock, flags);
