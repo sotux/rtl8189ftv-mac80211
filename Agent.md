@@ -465,6 +465,8 @@ insmod /tmp/rtl8189ftv.ko
 35. **`debug=4` 的 printk 洪泛会触发看门狗**：`DEBUG_TX` 在 AP 启动/流量期间逐帧/逐批 `dev_info`，串口 console 阻塞会导致 CPU 卡死并看门狗重启；调试前先 `dmesg -n 1` 关闭 console 输出，或只用聚合计数器/kprobe，不要长时间开启逐帧日志。重载模块时通过有线 SSH 执行 `wifi down; rmmod; insmod /tmp/rtl8189ftv.ko; wifi up`，不要用会断开当前管理链路的 Wi-Fi SSH。
 36. **v5.15.6 参考源码的使用方式**：厂商 `os_dep/linux` + `core/` 在 Linux 6.12 上不可直接编译（`complete_and_exit`、`prandom_u32`、`strlcpy`、`netif_napi_add`、cfg80211 key/beacon 回调等 API 已变化），且包含 WEXT/MP/P2P/WoWLAN/BT 共存等不需要的框架；只查 `docs/vendor-v5.15.6-reference.md` 中的纯硬件寄存器序列/表/描述符定义。特别记住：v5.15.6 `H2C_8188F_MACID_CFG(0x40)` 只是头文件宏（未实际调用），默认 `fw_ractrl=TRUE` 由固件 RA 选速；RF 0x18 必须读-改-写；C2H 的 `rpt_sel=1` 帧不能加 drvinfo/shift；SDIO RF 0x1B/0x1C 与 USB 不同；CLM/noise 寄存器为 0x890/0x894/0x8B4(bit16)/0x8D0/0x8F8/0xC50/0x80C(bit25)。
 
+37. **C2H TX report 的 ID 不可靠**：固件 C2H `0x03` CCX TX report 的 `payload[6]` 在部分冷启动/重传场景下不严格等于描述符 SW_DEFINE（实测可能滞后数个 ID），若只按 ID 精确匹配会出现 `matched=0`、所有报告 `timeout/unmatched`，导致 hostapd 认为认证/关联响应未 ACK，随后客户端发 Class 3 帧被 AP 以 reason 7 deauth。应先在 pending slots 中按 ID 精确匹配，未命中则回退到最早到期的 pending slot；vendor `CCX_FwC2HTxRpt_8188f()` 本身也不校验 `seq_no` 且只允许一个 outstanding 报告。
+
 ---
 
 ## 9. 完成标准

@@ -2057,6 +2057,28 @@ void rtl8189ftv_tx_report_c2h(struct rtl8189ftv_dev *rtl, const u8 *data,
 			break;
 		}
 	}
+	/*
+	 * Firmware does not always echo the latest SW_DEFINE value (vendor's
+	 * CCX handler ignores seq_no and assumes a single outstanding packet).
+	 * Fall back to the oldest pending request so management frames still
+	 * get their ACK status when the echoed byte lags or is reused.
+	 */
+	if (!skb) {
+		int oldest = -1;
+
+		for (i = 0; i < RTL8189FTV_TX_REPORT_SLOTS; i++) {
+			if (!rtl->tx_report_slots[i].skb)
+				continue;
+			if (oldest < 0 ||
+			    time_before(rtl->tx_report_slots[i].deadline,
+					rtl->tx_report_slots[oldest].deadline))
+				oldest = i;
+		}
+		if (oldest >= 0) {
+			skb = rtl->tx_report_slots[oldest].skb;
+			rtl->tx_report_slots[oldest].skb = NULL;
+		}
+	}
 	if (skb) {
 		rtl->tx_report_events++;
 		if (fail)

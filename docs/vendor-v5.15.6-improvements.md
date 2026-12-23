@@ -86,6 +86,13 @@
 - 修正：解析固件 C2H `0x0C` RA report（payload[0]=rate，bit7=SGI，0..11 legacy、12..19 MCS0..7；payload[1]=macid；payload[6]=bw），按 macid 查找站点并调用 `ieee80211_tx_rate_update()`；TX completion 中把 status rate 置为 `idx=-1,count=0`，不再上报伪造速率。
 - 实板验证：`iw dev phyX-ap0 station dump` 显示实际 `MCS 4/6 40MHz`（如 `81.0 MBit/s MCS 4 40MHz`、`121.5 MBit/s MCS 6 40MHz`），`expected throughput` 从 0.875 Mbps 恢复为 70–107 Mbps，无 WARN/oops。
 
+**冷启动关联失败修正（2026-12-23）**
+
+- 现象：刷机冷启动后客户端能收到认证/关联响应并显示关联成功，但很快被 AP 以 `Reason 7 (CLASS3_FRAME_FROM_NONASSOC_STA)` 去认证，OpenWrt 显示未连接；重新 `rmmod/insmod` 模块后恢复，但重启必现。
+- 根因：冷启动时固件 C2H TX report 的 `payload[6]` 未严格回显当前描述符 SW_DEFINE，驱动只按 ID 匹配导致所有报告 `unmatched` 并 200ms 超时，mac80211 把认证/关联响应判为未 ACK，hostapd 重试并拒绝 Class 3 帧。
+- 修正：`rtl8189ftv_tx_report_c2h()` 先按 report ID 精确匹配，未命中时回退匹配最早到期的 pending slot（与 vendor 不校验 `seq_no`、单 outstanding 的语义兼容）。
+- 实板验证：冷启动 `debug=0` 下 hostapd 正常完成 authenticated/associated/EAPOL-4WAY-HS-COMPLETED，`iw station dump` 显示关联成功且 RA report 更新 TX rate，无 WARN/oops。
+
 ### P0-2 RX 长度上限与 `IEEE80211_HT_CAP_MAX_AMSDU` 矛盾
 
 **现状**
