@@ -1111,7 +1111,7 @@ static u32 rtl8189ftv_tx_ht_ramask(u32 ramask, bool ht, bool ht40)
 {
 	if (!ht || !(ramask & 0x000ff000))
 		return ramask;
-	if ((ramask & 0x00f) && (ramask & 0xff0))
+	if ((ramask & 0x00f) || (ramask & 0xff0))
 		return ramask & (ht40 ? 0x000ff015 : 0x000ff005);
 	return ramask & (ht40 ? 0x000ff030 : 0x000ff010);
 }
@@ -1123,7 +1123,7 @@ static u8 rtl8189ftv_tx_rate_id(u32 ramask, bool ht, bool ht40)
 	bool mcs = ramask & 0x000ff000;
 
 	if (ht && mcs) {
-		if (cck && ofdm)
+		if (cck || ofdm)
 			return ht40 ? 1 : 3; /* BGN 40M/20M 1SS */
 		return 5; /* GN 1SS */
 	}
