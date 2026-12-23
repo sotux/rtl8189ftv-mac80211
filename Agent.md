@@ -441,6 +441,7 @@ insmod /tmp/rtl8189ftv.ko
 11. **不要改动 OpenWrt 与厂商目录**：需要固件时复制到板上或让用户修改 OpenWrt 配置，不要擅自改 `../rtl8189ES_linux` 或 `$HOME/projects/openwrt`。
 12. **性能与稳定性优先级**：首期先保证正确性，再启用 AMPDU、省电、硬件加密卸载等优化；不要一开始就打开未验证的 offload。
 13. **TX 页流控与上下文**：`.tx` 可能在原子上下文执行，不能直接休眠等待 TX 页；页/OQT 不足时入队后由 workqueue 轮询/延迟重试。本地 `FREE_TXPG`/`HISR` 等长于 4 字节的对齐访问走 CMD53 可避免 CMD52 逐字节读取造成明显轮询开销。
+14. **板端临时测试模块不要写入 overlay**：临时测试的新 `.ko` 禁止写入板端 overlay 的 `/lib/modules/...`（或任何 overlay 持久化路径），否则重启后该文件会继续覆盖 `/rom` 中的正式模块，导致误用旧测试模块并污染后续测试结果。临时模块放在 `/tmp`（重启自动清除）或 `/root`（使用时手动 `insmod`），测试结束后清理。
 14. **手动测试与 netifd 冲突**：若板端 `/etc/config/wireless` 存在 `radio0` 且驱动开机自动加载，OpenWrt `netifd`/`wifi-scripts` 可能自动创建/移除 `wlan0` 并报 `Not supported (-95)`；手动 `iw ... interface add wlan0` 前可临时 `uci set wireless.radio0.disabled=1 && uci commit wireless && wifi reload`，测试完成后恢复配置。
 15. **2.4 GHz 环境干扰**：实测同一驱动在拥挤信道（信道 9）吞吐明显低于干净信道（信道 13）；验证吞吐时记录 AP 信道/带宽/信号，并优先使用可控的干净信道进行对比。
 16. **AP Beacon 更新顺序**：Beacon 必须优先于普通数据帧（当前队列头部插入 `tx_pending`），否则数据繁忙时 `BCN_VALID` 轮询超时；Beacon work 只在 `BSS_CHANGED_BEACON_ENABLED`/`BSS_CHANGED_BEACON`/`.set_tim` 时调度，硬件按 `BCN_INTERVAL` 自动重复最新 Beacon，不要按每个 TBTT 轮询软件重发。
@@ -466,6 +467,8 @@ insmod /tmp/rtl8189ftv.ko
 36. **v5.15.6 参考源码的使用方式**：厂商 `os_dep/linux` + `core/` 在 Linux 6.12 上不可直接编译（`complete_and_exit`、`prandom_u32`、`strlcpy`、`netif_napi_add`、cfg80211 key/beacon 回调等 API 已变化），且包含 WEXT/MP/P2P/WoWLAN/BT 共存等不需要的框架；只查 `docs/vendor-v5.15.6-reference.md` 中的纯硬件寄存器序列/表/描述符定义。特别记住：v5.15.6 `H2C_8188F_MACID_CFG(0x40)` 只是头文件宏（未实际调用），默认 `fw_ractrl=TRUE` 由固件 RA 选速；RF 0x18 必须读-改-写；C2H 的 `rpt_sel=1` 帧不能加 drvinfo/shift；SDIO RF 0x1B/0x1C 与 USB 不同；CLM/noise 寄存器为 0x890/0x894/0x8B4(bit16)/0x8D0/0x8F8/0xC50/0x80C(bit25)。
 
 37. **C2H TX report 的 ID 不可靠**：固件 C2H `0x03` CCX TX report 的 `payload[6]` 在部分冷启动/重传场景下不严格等于描述符 SW_DEFINE（实测可能滞后数个 ID），若只按 ID 精确匹配会出现 `matched=0`、所有报告 `timeout/unmatched`，导致 hostapd 认为认证/关联响应未 ACK，随后客户端发 Class 3 帧被 AP 以 reason 7 deauth。应先在 pending slots 中按 ID 精确匹配，未命中则回退到最早到期的 pending slot；vendor `CCX_FwC2HTxRpt_8188f()` 本身也不校验 `seq_no` 且只允许一个 outstanding 报告。
+
+38. **临时 `.ko` 的存放位置**：不要用 `scp` 把测试模块直接放到 `/lib/modules/6.12.122/rtl8189ftv.ko` 或 overlay 下的其他路径；即使只覆盖一次，overlay 也会在重启后继续隐藏 `/rom` 中的正式模块，造成“刷机后仍是旧模块”的假象。临时测试统一放 `/tmp/rtl8189ftv.ko`（重启自动清除）或 `/root/rtl8189ftv.ko`（需手动加载），使用 `wifi down; rmmod rtl8189ftv; insmod /tmp/rtl8189ftv.ko; wifi up` 热加载。测试完成后删除临时文件，并确认 `/etc/modules.d/rtl8189ftv` 未被临时加入 `debug=` 等参数。
 
 ---
 
