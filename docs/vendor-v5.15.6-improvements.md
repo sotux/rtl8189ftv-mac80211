@@ -70,14 +70,21 @@
 - 修正 H2C `0x40`：`DISRA=0`、`DISPT=1`、`init_ra_lv=1`，并按厂商规则裁剪 HT rate mask（BGN40 `0x000ff015`、BGN20 `0x000ff005`）；2.4G HT 站点使用 BGN 1SS（40M=`1`、20M=`3`）。
 - 修正 `platform/rtl8189ftv_mac.c` 的 `ARFR0/ARFR1` 表，与厂商 `halhwimg8188f_mac.c` 字节表一致（`0x3e0ff000`、`0x000ff000`）。
 - 改用 `.sta_state` 在 ASSOC/AUTHORIZED 下发 Media Status/H2C `0x40`，并在 AUTHORIZED 时为 TID 0..7 调用 `ieee80211_start_tx_ba_session()`，避免 `HAS_RATE_CONTROL` 下 mac80211 不启动 A-MPDU；STA 关联路径同时更新 AP 站点的 `rate_id`。
-- 实板（Orange Pi Zero Plus，OpenWrt 25.12.7，HT40）验证：`tx stop` 显示 `ampdu` 占绝大多数、无 WARN/oops，iperf3 board→host 无 0 速率区间，host→board 约 42–44 Mbps。注意：固件 RA 模式下 `iw station dump` 的 `tx bitrate` 可能显示 1.0 Mbit/s（无逐包 TX status），属于显示限制。
+- 实板（Orange Pi Zero Plus，OpenWrt 25.12.7，HT40）验证：`tx stop` 显示 `ampdu` 占绝大多数、无 WARN/oops，iperf3 board→host 无 0 速率区间，host→board 约 42–44 Mbps。固件 RA 模式下必须解析 C2H `0x0C` RA report 并调用 `ieee80211_tx_rate_update()` 上报真实 TX rate；TX completion 不要伪造 `control.rates[0]`，否则 `iw station dump`/OpenWrt 页面会恒显示 1.0 Mbit/s 20MHz。
 
 **P0-1 后续修正（2026-12-23）：2.4G HT 的 `RATE_ID` 不能用 GN（5）**
 
 - 现象：板端 TX 方向 `iperf3 -R` 出现大量 TCP 重传（`Retr` 数百），吞吐下降。
 - 根因：`rtl8189ftv_tx_rate_id()` 把仅含 OFDM 能力的 2.4G HT 站点误判为 GN 1SS（`rate_id=5`），固件 RA 使用 GN 表/掩码；实测 GN 表在 HT40 下吞吐约 9 Mbps 且重传明显。
 - 修正：只要站点有 OFDM/CCK 且支持 HT，就使用 2.4G BGN 1SS 表（40M=`1`、20M=`3`）；`rtl8189ftv_tx_ht_ramask()` 同步使用 BGN mask。
-- 实测（同一干扰环境、干净加载）：BGN 修正后 board→host `iperf3` TCP `Retr=0`（此前 GN 表约 3–8、minstrel 旧实现约 150–221 次重传），固件 RA 生效（`station dump tx bitrate=1.0 Mbit/s` 为无逐包 status 的显示限制），无 WARN/oops。
+- 实测（同一干扰环境、干净加载）：BGN 修正后 board→host `iperf3` TCP `Retr=0`（此前 GN 表约 3–8、minstrel 旧实现约 150–221 次重传），固件 RA 生效，无 WARN/oops。
+
+**RA report 显示修正（2026-12-23）**
+
+- 现象：OpenWrt 无线页面/`iw station dump` 的 `tx bitrate` 恒为 `1.0 MBit/s`、`20MHz`，与主机侧观察到的 MCS/40MHz 实际发送不符。
+- 根因：`HAS_RATE_CONTROL` 下 mac80211 跳过 `ieee80211_tx_h_rate_ctrl()`，`control.rates[0]` 保持零值（legacy idx 0 = 1Mbps，无 40MHz flag）；`rtl8189ftv_tx_complete()` 对其设置 `count=1` 后，每个 TX status 都会把 station `last_rate` 更新为 1Mbps/20MHz。
+- 修正：解析固件 C2H `0x0C` RA report（payload[0]=rate，bit7=SGI，0..11 legacy、12..19 MCS0..7；payload[1]=macid；payload[6]=bw），按 macid 查找站点并调用 `ieee80211_tx_rate_update()`；TX completion 中把 status rate 置为 `idx=-1,count=0`，不再上报伪造速率。
+- 实板验证：`iw dev phyX-ap0 station dump` 显示实际 `MCS 4/6 40MHz`（如 `81.0 MBit/s MCS 4 40MHz`、`121.5 MBit/s MCS 6 40MHz`），`expected throughput` 从 0.875 Mbps 恢复为 70–107 Mbps，无 WARN/oops。
 
 ### P0-2 RX 长度上限与 `IEEE80211_HT_CAP_MAX_AMSDU` 矛盾
 
