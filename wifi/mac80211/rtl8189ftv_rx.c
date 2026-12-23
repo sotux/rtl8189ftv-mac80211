@@ -74,6 +74,12 @@ struct rtl8189ftv_rx_desc {
 	bool rpt_sel;
 	u8 rxmcs;
 	u8 bw;
+	bool splcp;
+	bool amsdu;
+	bool mdata;
+	bool mfrag;
+	u16 seq;
+	u8 frag;
 	u32 tsfl;
 };
 
@@ -156,6 +162,7 @@ static void rtl8189ftv_rx_parse_desc(const u8 *p,
 				     struct rtl8189ftv_rx_desc *desc)
 {
 	u32 dw0 = rtl8189ftv_rx_le32(p);
+	u32 dw1 = rtl8189ftv_rx_le32(p + 4);
 	u32 dw2 = rtl8189ftv_rx_le32(p + 8);
 	u32 dw3 = rtl8189ftv_rx_le32(p + 12);
 	u32 dw4 = rtl8189ftv_rx_le32(p + 16);
@@ -177,7 +184,13 @@ static void rtl8189ftv_rx_parse_desc(const u8 *p,
 	desc->shift = (dw0 >> 24) & 0x3;
 	desc->phy_stats = (dw0 >> 26) & 1;
 	desc->swdec = (dw0 >> 27) & 1;
+	desc->amsdu = (dw1 >> 13) & 1;
+	desc->mdata = (dw1 >> 26) & 1;
+	desc->mfrag = (dw1 >> 27) & 1;
+	desc->seq = dw2 & 0xfff;
+	desc->frag = (dw2 >> 12) & 0xf;
 	desc->rxmcs = dw3 & 0x7f;
+	desc->splcp = dw4 & 1;
 	desc->bw = (dw4 >> 4) & 0x3;
 	desc->tsfl = dw5;
 }
@@ -229,6 +242,14 @@ static void rtl8189ftv_rx_submit_frame(struct rtl8189ftv_dev *rtl,
 		rtl->rx_dropped++;
 		rtl->rx_bad_rate++;
 		return;
+	}
+
+	if (desc->splcp) {
+		if (status->encoding == RX_ENC_HT)
+			status->enc_flags |= RX_ENC_FLAG_SHORT_GI;
+		else if (status->encoding == RX_ENC_LEGACY &&
+			 status->rate_idx <= 3)
+			status->enc_flags |= RX_ENC_FLAG_SHORTPRE;
 	}
 
 	/*

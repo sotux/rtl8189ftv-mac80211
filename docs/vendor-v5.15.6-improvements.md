@@ -249,6 +249,12 @@ rtl8189ftv_survey_finish_clm(rtl, 0);
 
 部分重组/解析由 mac80211 和硬件完成，但 P0-2 的长度限制是明确问题。如果后续启用 A-MSDU 或更复杂的 A-MPDU 场景，建议对照厂商 `rtl8188f_query_rx_desc_status()` 补齐相关字段，并在抓包/吞吐测试中确认。
 
+**完成情况（P1-4，已实板验证）**
+
+- 补齐 `rtl8189ftv_rx_desc` 的 `amsdu`、`mdata`、`mfrag`、`seq`、`frag`、`splcp` 解析；根据 `splcp` 设置 HT 的 `RX_ENC_FLAG_SHORT_GI` 或 CCK 的 `RX_ENC_FLAG_SHORTPRE`。
+- 8188F 的 RX descriptor 没有暴露 A-MPDU last/delimiter CRC 字段，暂不伪造 `RX_FLAG_AMPDU_IS_LAST`/`RX_FLAG_AMPDU_DELIM_CRC_ERR`。
+- 实板验证 host→board iperf3 约 27 Mbps，`rx_bad_len=0`、`rx_bad_rate=0`、无 WARN/oops。
+
 ---
 
 ## 4. 次要观察与待核对项
