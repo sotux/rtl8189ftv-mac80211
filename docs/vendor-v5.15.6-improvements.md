@@ -194,6 +194,13 @@ for (i = 0; i < 300; i++) {
 - 重点关注主 1/中心 3、主 5/中心 7 等 spur 表和功率组不同的信道，以及主 6/中心 8；
 - 先修 P0-1，否则速率控制失真会干扰吞吐结论。
 
+**完成情况（P1-1 A/B 结论）**
+
+- 在 P0-1 固件 RA 修复后，于同一板/同一信道 6 HT40（主机经 Wi-Fi 连接 AP）做了 A/B：
+  - 当前 primary 方案：board→host iperf3 约 25–36 Mbps，A-MPDU 正常；
+  - v5.15.6 center 方案（spur calibration 和 TX power 改传 `center`）：连续测试约 12–14 Mbps，吞吐明显下降。
+- 结论：保留 primary 方案（`spur_calibration(primary)`、`set_tx_power(primary, ht40)`），不采纳 center 改动；后续如要继续，需要进一步确认 HT40 center 下 notch filter 和功率组对 1T1R 的影响。
+
 ### P1-2 缺少 DIG/EDCCA/thermal tracking/DM watchdog
 
 当前驱动只有 PHY 初始化时的一次配置和第一次 `ops_start()` 的 path-A IQK，尚未实现厂商的：
