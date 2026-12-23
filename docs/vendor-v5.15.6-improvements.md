@@ -3,7 +3,7 @@
 > 日期：2026-12-22  
 > 参考源码：`$HOME/projects/rtl8189fs/rtl8189FS_linux_v5.15.6-11-g51d21ab4e.20230207`  
 > 当前驱动：`rtl8189ftv-mac80211`（行号基于当前工作区，HEAD `df0d132` 之后的工作区代码）  
-> 状态：**分析/评审文档，尚未按本文修改驱动代码**。  
+> 状态：**按本文逐项修复中**。P0-1 已实现并实板验证。  
 > 关联文档：[vendor-v5.15.6-reference.md](./vendor-v5.15.6-reference.md)、[implementation-plan.md](./implementation-plan.md)、[M9 测试报告](./m9-test-report.md)。
 
 本文档记录将本驱动的 TX/RX、速率控制、信道/功率、校准与 survey 实现同 Realtek v5.15.6 对照后发现的缺陷、性能改进点和“已核对无需改动”的项目，作为后续修复和实板验证的顺序依据。
@@ -63,6 +63,14 @@
 
 1. **恢复固件 RA**：数据 descriptor 去掉 `USE_DRIVER_RATE`/`TX_RATE`，调整或移除 H2C `0x40` 的 `DISPT|DISRA`，并考虑设置 `HAS_RATE_CONTROL`。此前固件 RA 实验退化可能受到描述符/其他 TX 问题干扰，应重新验证 HT20/HT40 与干扰环境。
 2. **保留 `minstrel_ht`**：实现真实 TX status。至少不能让超时/未确认帧报 ACK；需要让硬件 TX report 覆盖用于速率反馈的帧，或设计合理的采样/聚合反馈机制；A-MPDU 的 `ampdu_len`/`ampdu_ack_len` 不能恒为 1。
+
+**完成情况（P0-1，已实板验证）**
+
+- 采用方案 1：设置 `HAS_RATE_CONTROL`，单播数据 descriptor 不再写 `USE_DRIVER_RATE`/`TX_RATE`，由固件 RA 选择速率；仅保留 HT 的 `DATA_BW`/`DATA_SC`/`DATA_SHORT`。
+- 修正 H2C `0x40`：`DISRA=0`、`DISPT=1`、`init_ra_lv=1`，并按厂商规则裁剪 HT rate mask（GN40 `0x000ff030`、GN20 `0x000ff010`、BGN40 `0x000ff015`、BGN20 `0x000ff005`）；`RATE_ID` 仅在 CCK+OFDM 同时存在时使用 BGN，否则使用 GN 1SS（`5`）。
+- 修正 `platform/rtl8189ftv_mac.c` 的 `ARFR0/ARFR1` 表，与厂商 `halhwimg8188f_mac.c` 字节表一致（`0x3e0ff000`、`0x000ff000`）。
+- 改用 `.sta_state` 在 ASSOC/AUTHORIZED 下发 Media Status/H2C `0x40`，并在 AUTHORIZED 时为 TID 0..7 调用 `ieee80211_start_tx_ba_session()`，避免 `HAS_RATE_CONTROL` 下 mac80211 不启动 A-MPDU；STA 关联路径同时更新 AP 站点的 `rate_id`。
+- 实板（Orange Pi Zero Plus，OpenWrt 25.12.7，HT40）验证：`tx stop` 显示 `ampdu` 占绝大多数、无 WARN/oops，iperf3 board→host 无 0 速率区间，host→board 约 42–44 Mbps。注意：固件 RA 模式下 `iw station dump` 的 `tx bitrate` 可能显示 1.0 Mbit/s（无逐包 TX status），属于显示限制。
 
 ### P0-2 RX 长度上限与 `IEEE80211_HT_CAP_MAX_AMSDU` 矛盾
 

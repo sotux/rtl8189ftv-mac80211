@@ -479,14 +479,14 @@ int rtl8189ftv_mac_init_tx(struct rtl8189ftv_dev *rtl)
 	if (ret)
 		return ret;
 	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_ARFR0 + 4,
-				      0xfffff000);
+				      0x3e0ff000);
 	if (ret)
 		return ret;
 	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_ARFR1, 0x00000010);
 	if (ret)
 		return ret;
 	ret = rtl8189ftv_sdio_write32(rtl, RTL8189FTV_REG_ARFR1 + 4,
-				      0x003ff000);
+				      0x000ff000);
 	if (ret)
 		return ret;
 

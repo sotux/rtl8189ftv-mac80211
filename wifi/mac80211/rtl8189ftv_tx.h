@@ -43,6 +43,9 @@ int rtl8189ftv_tx_sta_add(struct rtl8189ftv_dev *rtl,
 int rtl8189ftv_tx_sta_remove(struct rtl8189ftv_dev *rtl,
 			     struct ieee80211_vif *vif,
 			     struct ieee80211_sta *sta);
+int rtl8189ftv_tx_sta_config(struct rtl8189ftv_dev *rtl,
+			     struct ieee80211_vif *vif,
+			     struct ieee80211_sta *sta, u16 state);
 int rtl8189ftv_tx_ampdu_action(struct rtl8189ftv_dev *rtl,
 			       struct ieee80211_vif *vif,
 			       struct ieee80211_ampdu_params *params);

@@ -361,41 +361,26 @@ static int rtl8189ftv_tx_prepare(struct rtl8189ftv_dev *rtl,
 	}
 
 	/*
-	 * Management/beacon and multicast frames are sent at 1M. Unicast
-	 * data uses the rate selected by mac80211's rate control.
+	 * Management/beacon and multicast frames are sent at 1M. Firmware RA
+	 * chooses the rate for unicast data.
 	 */
 	if (is_mgmt || is_bmc || special) {
 		dword3 |= RTL8189FTV_TX_DESC_USE_DRIVER_RATE;
 		dword4 |= RTL8189FTV_TX_RATE_1M;
-	} else {
-		struct ieee80211_tx_rate *txrate = &tx_info->control.rates[0];
-
-		dword3 |= RTL8189FTV_TX_DESC_USE_DRIVER_RATE;
-		if (txrate->idx >= 0) {
-			u32 hw_rate;
-
-			if (txrate->flags & IEEE80211_TX_RC_MCS) {
-				is_ht = true;
-				hw_rate = 12 + txrate->idx;
-				if (txrate->flags & IEEE80211_TX_RC_40_MHZ_WIDTH) {
-					dword5 |= BIT(5);
-				} else {
-					subchannel = rtl8189ftv_tx_subchannel(rtl);
-					dword5 |= subchannel;
-				}
-			} else {
-				hw_rate = txrate->idx;
-			}
-			dword4 |= hw_rate & 0x7f;
-
-			if (txrate->flags & IEEE80211_TX_RC_SHORT_GI)
-				dword5 |= RTL8189FTV_TX_DESC_DATA_SHORT;
-			else if (!(txrate->flags & IEEE80211_TX_RC_MCS) &&
-				 tx_info->control.short_preamble)
-				dword5 |= RTL8189FTV_TX_DESC_DATA_SHORT;
+	} else if (sta && sta->deflink.ht_cap.ht_supported) {
+		is_ht = true;
+		if ((sta->deflink.ht_cap.cap &
+		     IEEE80211_HT_CAP_SUP_WIDTH_20_40) &&
+		    rtl8189ftv_tx_is_ht40(rtl)) {
+			dword5 |= BIT(5);
 		} else {
-			dword4 |= RTL8189FTV_TX_RATE_1M;
+			subchannel = rtl8189ftv_tx_subchannel(rtl);
+			dword5 |= subchannel;
 		}
+		if (sta->deflink.ht_cap.cap &
+		    (rtl8189ftv_tx_is_ht40(rtl) ? IEEE80211_HT_CAP_SGI_40 :
+						   IEEE80211_HT_CAP_SGI_20))
+			dword5 |= RTL8189FTV_TX_DESC_DATA_SHORT;
 	}
 
 	if (tx_info->control.use_rts ||
@@ -1093,16 +1078,24 @@ static int rtl8189ftv_tx_h2c_rate_mask(struct rtl8189ftv_dev *rtl, u8 macid,
 
 	cmd[0] = RTL8189FTV_H2C_MACID_CFG;
 	cmd[1] = macid;
-	cmd[2] = (rate_id & 0x1f) | (sgi ? BIT(7) : 0);
-	/* mac80211 drives rate selection; 8188F has no power training. */
+	cmd[2] = (rate_id & 0x1f) | BIT(5) | (sgi ? BIT(7) : 0);
+	/* Firmware RA, no power training (8188F does not enable it). */
 	cmd[3] = RTL8189FTV_H2C_MACID_CFG_DISPT |
-		 RTL8189FTV_H2C_MACID_CFG_DISRA |
 		 (ht40 ? BIT(0) : 0);
 	cmd[4] = ramask & 0xff;
 	cmd[5] = (ramask >> 8) & 0xff;
 	cmd[6] = (ramask >> 16) & 0xff;
 	cmd[7] = (ramask >> 24) & 0xff;
 	return rtl8189ftv_tx_h2c_cmd(rtl, cmd, sizeof(cmd));
+}
+
+static u32 rtl8189ftv_tx_ht_ramask(u32 ramask, bool ht, bool ht40)
+{
+	if (!ht || !(ramask & 0x000ff000))
+		return ramask;
+	if ((ramask & 0x00f) && (ramask & 0xff0))
+		return ramask & (ht40 ? 0x000ff015 : 0x000ff005);
+	return ramask & (ht40 ? 0x000ff030 : 0x000ff010);
 }
 
 static u8 rtl8189ftv_tx_rate_id(u32 ramask, bool ht, bool ht40)
@@ -1112,7 +1105,7 @@ static u8 rtl8189ftv_tx_rate_id(u32 ramask, bool ht, bool ht40)
 	bool mcs = ramask & 0x000ff000;
 
 	if (ht && mcs) {
-		if (cck || ofdm)
+		if (cck && ofdm)
 			return ht40 ? 1 : 3; /* BGN 40M/20M 1SS */
 		return 5; /* GN 1SS */
 	}
@@ -1496,6 +1489,7 @@ int rtl8189ftv_tx_bss_info(struct rtl8189ftv_dev *rtl,
 			bool ht = false;
 			bool sgi = false;
 			bool ht40 = false;
+			u8 rate_id = 0;
 
 			if (is_valid_ether_addr(vif->cfg.ap_addr)) {
 				ret = rtl8189ftv_tx_set_bssid(rtl,
@@ -1519,6 +1513,14 @@ int rtl8189ftv_tx_bss_info(struct rtl8189ftv_dev *rtl,
 					sgi = sta->deflink.ht_cap.cap &
 					      (ht40 ? IEEE80211_HT_CAP_SGI_40 :
 						      IEEE80211_HT_CAP_SGI_20);
+				if (ramask) {
+					ramask = rtl8189ftv_tx_ht_ramask(ramask, ht,
+								 ht40);
+					rate_id = rtl8189ftv_tx_rate_id(ramask, ht,
+									ht40);
+					((struct rtl8189ftv_sta *)sta->drv_priv)->rate_id =
+						rate_id;
+				}
 			}
 			rcu_read_unlock();
 
@@ -1528,9 +1530,6 @@ int rtl8189ftv_tx_bss_info(struct rtl8189ftv_dev *rtl,
 					 "assoc sta=%d bssid=%pM ramask=0x%08x ht=%d sgi=%d\n",
 					 !!sta, vif->cfg.ap_addr, ramask, ht, sgi);
 			if (ramask) {
-				u8 rate_id =
-					rtl8189ftv_tx_rate_id(ramask, ht, ht40);
-
 				rtl->rate_id = rate_id;
 				ret = rtl8189ftv_tx_h2c_rate_mask(rtl, 0,
 								  rate_id,
@@ -1709,11 +1708,6 @@ int rtl8189ftv_tx_sta_add(struct rtl8189ftv_dev *rtl,
 {
 	struct rtl8189ftv_sta *sta_info =
 		(struct rtl8189ftv_sta *)sta->drv_priv;
-	struct ieee80211_sta_ht_cap *ht_cap = &sta->deflink.ht_cap;
-	u32 ramask;
-	u8 rate_id;
-	bool ht40, sgi = false;
-	int ret;
 
 	if (vif->type == NL80211_IFTYPE_STATION) {
 		sta_info->macid = 0;
@@ -1724,6 +1718,25 @@ int rtl8189ftv_tx_sta_add(struct rtl8189ftv_dev *rtl,
 	sta_info->macid = rtl8189ftv_tx_alloc_macid(rtl);
 	if (!sta_info->macid)
 		return -ENOSPC;
+	return 0;
+}
+
+int rtl8189ftv_tx_sta_config(struct rtl8189ftv_dev *rtl,
+			     struct ieee80211_vif *vif,
+			     struct ieee80211_sta *sta, u16 state)
+{
+	struct rtl8189ftv_sta *sta_info =
+		(struct rtl8189ftv_sta *)sta->drv_priv;
+	struct ieee80211_sta_ht_cap *ht_cap = &sta->deflink.ht_cap;
+	u32 ramask;
+	bool ht40, sgi = false;
+	u8 rate_id;
+	int ret;
+
+	if (vif->type != NL80211_IFTYPE_AP || !sta_info->macid)
+		return 0;
+	if (state != IEEE80211_STA_ASSOC && state != IEEE80211_STA_AUTHORIZED)
+		return 0;
 
 	ramask = sta->deflink.supp_rates[0] & 0xfff;
 	ht40 = ht_cap->ht_supported &&
@@ -1734,18 +1747,18 @@ int rtl8189ftv_tx_sta_add(struct rtl8189ftv_dev *rtl,
 		sgi = ht_cap->cap & (ht40 ? IEEE80211_HT_CAP_SGI_40 :
 					    IEEE80211_HT_CAP_SGI_20);
 	}
-
+	ramask = rtl8189ftv_tx_ht_ramask(ramask, ht_cap->ht_supported, ht40);
 	rate_id = rtl8189ftv_tx_rate_id(ramask, ht_cap->ht_supported, ht40);
 	sta_info->rate_id = rate_id;
-	ret = rtl8189ftv_tx_h2c_rate_mask(rtl, sta_info->macid, rate_id,
-					  ramask, sgi, ht40);
-	if (ret)
-		dev_warn(rtl->dev, "MACID rate mask H2C failed: %d\n", ret);
+
 	ret = rtl8189ftv_tx_h2c_media_status(rtl, sta_info->macid,
 					     RTL8189FTV_H2C_ROLE_STA, true);
 	if (ret)
 		dev_warn(rtl->dev, "STA media status H2C failed: %d\n", ret);
-
+	ret = rtl8189ftv_tx_h2c_rate_mask(rtl, sta_info->macid, rate_id,
+					  ramask, sgi, ht40);
+	if (ret)
+		dev_warn(rtl->dev, "MACID rate mask H2C failed: %d\n", ret);
 	return 0;
 }
 

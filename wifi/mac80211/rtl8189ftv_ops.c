@@ -252,22 +252,29 @@ static int rtl8189ftv_ops_conf_tx(struct ieee80211_hw *hw,
 	return rtl8189ftv_tx_conf_tx(rtl, queue, params);
 }
 
-static int rtl8189ftv_ops_sta_add(struct ieee80211_hw *hw,
-				  struct ieee80211_vif *vif,
-				  struct ieee80211_sta *sta)
+static int rtl8189ftv_ops_sta_state(struct ieee80211_hw *hw,
+				    struct ieee80211_vif *vif,
+				    struct ieee80211_sta *sta,
+				    enum ieee80211_sta_state old_state,
+				    enum ieee80211_sta_state new_state)
 {
 	struct rtl8189ftv_dev *rtl = hw->priv;
+	int ret, tid;
 
-	return rtl8189ftv_tx_sta_add(rtl, vif, sta);
-}
+	if (old_state == IEEE80211_STA_NOTEXIST)
+		ret = rtl8189ftv_tx_sta_add(rtl, vif, sta);
+	else if (new_state == IEEE80211_STA_NOTEXIST)
+		ret = rtl8189ftv_tx_sta_remove(rtl, vif, sta);
+	else
+		ret = rtl8189ftv_tx_sta_config(rtl, vif, sta, new_state);
+	if (ret)
+		return ret;
 
-static int rtl8189ftv_ops_sta_remove(struct ieee80211_hw *hw,
-				     struct ieee80211_vif *vif,
-				     struct ieee80211_sta *sta)
-{
-	struct rtl8189ftv_dev *rtl = hw->priv;
-
-	return rtl8189ftv_tx_sta_remove(rtl, vif, sta);
+	if (new_state == IEEE80211_STA_AUTHORIZED && sta->wme) {
+		for (tid = 0; tid < 8; tid++)
+			ieee80211_start_tx_ba_session(sta, tid, 0);
+	}
+	return 0;
 }
 
 static int rtl8189ftv_ops_set_rts_threshold(struct ieee80211_hw *hw,
@@ -330,8 +337,7 @@ const struct ieee80211_ops rtl8189ftv_ops = {
 	.set_tim = rtl8189ftv_ops_set_tim,
 	.set_key = rtl8189ftv_ops_set_key,
 	.conf_tx = rtl8189ftv_ops_conf_tx,
-	.sta_add = rtl8189ftv_ops_sta_add,
-	.sta_remove = rtl8189ftv_ops_sta_remove,
+	.sta_state = rtl8189ftv_ops_sta_state,
 	.set_rts_threshold = rtl8189ftv_ops_set_rts_threshold,
 	.ampdu_action = rtl8189ftv_ops_ampdu_action,
 	.wake_tx_queue = ieee80211_handle_wake_tx_queue,
@@ -347,6 +353,7 @@ int rtl8189ftv_wifi_register(struct rtl8189ftv_dev *rtl)
 
 	ieee80211_hw_set(hw, SIGNAL_DBM);
 	ieee80211_hw_set(hw, AMPDU_AGGREGATION);
+	ieee80211_hw_set(hw, HAS_RATE_CONTROL);
 	ieee80211_hw_set(hw, MFP_CAPABLE);
 	hw->queues = 4;
 	hw->extra_tx_headroom = 40;
