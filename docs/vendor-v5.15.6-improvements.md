@@ -3,7 +3,7 @@
 > 日期：2026-12-22  
 > 参考源码：`$HOME/projects/rtl8189fs/rtl8189FS_linux_v5.15.6-11-g51d21ab4e.20230207`  
 > 当前驱动：`rtl8189ftv-mac80211`（行号基于当前工作区，HEAD `df0d132` 之后的工作区代码）  
-> 状态：**按本文逐项修复中**。P0-1 已按方案 1（固件 RA）实现并实板验证；2026-12-23 决定切换为方案 2（mac80211 软件速率控制 + 真实 TX status），实施计划见 [software-rate-control-plan.md](./software-rate-control-plan.md)。
+> 状态：**按本文逐项修复中**。P0-1 已按方案 2 实施并实板验证（mac80211 `minstrel_ht` 软件速率控制 + A-MPDU 批次采样真实 CCX TX status），实现细节、取舍与测试数据见 [software-rate-control-plan.md](./software-rate-control-plan.md) 第 8 节。
 > 关联文档：[vendor-v5.15.6-reference.md](./vendor-v5.15.6-reference.md)、[implementation-plan.md](./implementation-plan.md)、[M9 测试报告](./m9-test-report.md)、[软件速率控制实施计划](./software-rate-control-plan.md)。
 
 本文档记录将本驱动的 TX/RX、速率控制、信道/功率、校准与 survey 实现同 Realtek v5.15.6 对照后发现的缺陷、性能改进点和“已核对无需改动”的项目，作为后续修复和实板验证的顺序依据。

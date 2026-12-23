@@ -354,7 +354,6 @@ int rtl8189ftv_wifi_register(struct rtl8189ftv_dev *rtl)
 
 	ieee80211_hw_set(hw, SIGNAL_DBM);
 	ieee80211_hw_set(hw, AMPDU_AGGREGATION);
-	ieee80211_hw_set(hw, HAS_RATE_CONTROL);
 	ieee80211_hw_set(hw, MFP_CAPABLE);
 	hw->queues = 4;
 	hw->extra_tx_headroom = 40;

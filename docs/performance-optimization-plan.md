@@ -4,7 +4,7 @@
 > 当前驱动：`466d730`（含固件 RA C2H 0x0C 显示修正与 C2H TX report 回退匹配）  
 > 测试平台：Orange Pi Zero Plus（全志 H5 + RTL8189FTV SDIO）+ 主机 `wlp0s20f3`，OpenWrt 25.12.7，内核 6.12.122，mac80211 backports 6.18.67
 >
-> **2026-12-23 决策更新**：P0-1 从方案 1（固件 RA）切换为方案 2（mac80211 `minstrel_ht` 软件速率控制 + 真实 TX status）。正式实施计划见 [software-rate-control-plan.md](./software-rate-control-plan.md)；本文保留前期对照测试与探索记录，步骤 1~5 中的固件 RA 路线已被正式计划替代。
+> **2026-12-23 决策更新**：P0-1 从方案 1（固件 RA）切换为方案 2（mac80211 `minstrel_ht` 软件速率控制 + 真实 TX status）。正式实施计划见 [software-rate-control-plan.md](./software-rate-control-plan.md)；本文保留前期对照测试与探索记录，步骤 1~5 中的固件 RA 路线已被正式计划替代。方案 2 最终实现与实测数据见该计划文档第 8 节。
 
 ## 1. 对照测试方法与结果
 

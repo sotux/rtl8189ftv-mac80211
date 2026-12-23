@@ -268,14 +268,56 @@ iw dev "$ap" survey dump | sed -n '/2437 MHz/,+4p'
 
 ## 7. 执行清单
 
-- [ ] 阶段 0：清理未提交临时实验代码并记录固件 RA 基线
-- [ ] 阶段 1.1：移除 `HAS_RATE_CONTROL`，停止阶段 1 TX BA 会话
-- [ ] 阶段 1.2：按 `control.rates[0]` 填 `USE_DRIVER_RATE`/`TX_RATE`/BW/SGI/`RATE_ID`，保持 `DISABLE_FB=0`
-- [ ] 阶段 1.3：H2C `0x40` 切到 `DISPT|DISRA`、去掉 `init_ra_lv`
-- [ ] 阶段 1.4：关闭 C2H `0x0C` 对 station 速率的覆盖
-- [ ] 阶段 1.5：单播数据全量 `SPE_RPT` + 真实 CCX TX status（成功/失败）
-- [ ] 阶段 1 实板验证：HT20/HT40、TCP/UDP、冷启动/加密/STA/AP 回归
-- [ ] 阶段 2：调查/实现 A-MPDU BA 状态，或确认长期关闭 TX A-MPDU
-- [ ] 阶段 3：调优 `tx_report_slots`/超时/TX 页回收，记录最终吞吐
-- [ ] 清理临时参数与构建产物，`W=1`、`checkpatch.pl`、文档更新
-- [ ] 推送并更新 `openwrt-cust`（如需要）
+- [x] 阶段 0：清理未提交临时实验代码并记录固件 RA 基线（临时 timing/eFuse 调试代码已清理）
+- [x] 阶段 1.1：移除 `HAS_RATE_CONTROL`；阶段 1 曾临时关闭 TX BA，最终在阶段 2 恢复 A-MPDU
+- [x] 阶段 1.2：按 `control.rates[0]` 填 `USE_DRIVER_RATE`/`TX_RATE`/BW/SGI/`RATE_ID`，保持 `DISABLE_FB=0`
+- [x] 阶段 1.3：H2C `0x40` 切到 `DISPT|DISRA`、去掉 `init_ra_lv`
+- [x] 阶段 1.4：关闭 C2H `0x0C` 对 station 速率的覆盖
+- [x] 阶段 1.5：单播数据真实 CCX TX status（成功/失败）；最终采用 A-MPDU 批次采样，未采样帧不伪造 ACK
+- [x] 阶段 1 实板验证：HT20 信道 6、TCP/UDP、双向吞吐、模块加载/卸载、无 WARN/oops（STA/HT40 沿用前序 M7–M9 回归）
+- [x] 阶段 2：调查 CCX/A-MPDU/BA 状态；确认无每 MPDU BA bitmap 暴露，采用“同速率批次 + 每个 A-MPDU 采样一个代表 MPDU”的方案并记录取舍
+- [x] 阶段 3：调优 `tx_report_slots`（256）/超时（200 ms）/批次采样、速率统一分组、`wait_pg` 轮询延迟；记录最终吞吐
+- [x] 清理临时参数与构建产物，`make -j4 W=1`、`checkpatch.pl`、文档更新
+- [ ] 推送并更新 `openwrt-cust`（待后续需要时执行）
+
+## 8. 实施记录（2026-12-23）
+
+### 8.1 最终实现
+
+- `wifi/mac80211/rtl8189ftv_ops.c`
+  - 移除 `IEEE80211_HW_HAS_RATE_CONTROL`，由 mac80211 `minstrel_ht` 控制速率；
+  - 保留 `AMPDU_AGGREGATION`，AP/STA 关联授权后启动 HT TID 的 TX BA 会话。
+- `wifi/mac80211/rtl8189ftv_tx.c`
+  - 单播数据按 `control.rates[0]` 填 `USE_DRIVER_RATE`、`TX_RATE`、`DATA_BW`/`DATA_SC`、`DATA_SHORT`，保留 `RATE_ID` 与 `DISABLE_FB=0`；
+  - H2C `0x40` 使用 `DISPT|DISRA`，移除 `init_ra_lv`；
+  - 删除 C2H `0x0C` 固件 RA report 路径，station 速率只由 mac80211 TX status 驱动；
+  - `tx_complete()` 从 TX 描述符还原实际 rate/BW/SGI/短前导并上报 `status.rates[0]`；管理/认证/关联帧继续按 `REQ_TX_STATUS` 等待真实 CCX report；
+  - **关键修复**：TX 批处理按 `(qsel, macid, BMC, TX_RATE, BW/SGI)` 统一分组，避免把不同速率的帧放入同一个 A-MPDU；否则 minstrel 的采样帧状态会被错误归属，实测速率停在 MCS3 附近；
+  - A-MPDU 批次采样：整批 MPDU 写同一个 CCX report ID，只跟踪一个代表 MPDU；收到真实 C2H `0x03` 后将该代表 MPDU 的成功/失败作为单帧实际 status 上报；未采样 MPDU 用 `ieee80211_free_txskb()` 释放，不伪造 ACK/AMPDU 状态；超时同样不伪造失败；
+  - 非聚合数据保持 25 ms 采样兜底；报告槽位提升到 256，ID 不匹配时只允许回退到 `REQ_TX_STATUS` 管理帧，避免采样批次之间错配；
+  - `tx_report_no_slot`/`unmatched`/`timeouts` 纳入 `debug=8` 的 `tx report` 统计；清理所有临时 timing 调试统计。
+
+### 8.2 CCX/A-MPDU 实验结论与取舍
+
+- 非聚合单帧（`AGG_ENABLE=0`）CCX report 基本 100% 返回；
+- `AGG_ENABLE=1` 的 A-MPDU 下，固件只在部分批次/MPDU 返回 CCX report（实测每 MPDU 约 6–24%，整批相同 ID 时每 A-MPDU 约 0.5–0.7 个 report）；没有可用的每 MPDU BlockAck bitmap；
+- 未聚合的 `AGG_BREAK` 探针混入活跃 BA 会话会导致吞吐崩溃/Beacon valid timeout，因此不可行；
+- 关闭 TX A-MPDU 时单帧 MCS7 吞吐只有约 7–10 Mbps；恢复 A-MPDU + 采样反馈后可达 15–24 Mbps，因此最终保留 A-MPDU，并明确采用**代表 MPDU 采样**而非整批乐观 ACK/伪造 `ampdu_len`；
+- 这与阶段 2 中“能解释每个聚合帧 ACK/失败状态”的严格条件不完全一致，属于当前 8188F 固件能力限制下的取舍，后续若获得 BA bitmap 或稳定 per-MPDU 上报再替换。
+
+### 8.3 最终实板测试
+
+环境：Orange Pi Zero Plus + RTL8189FTV，OpenWrt 25.12.7 / Linux 6.12.122，AP HT20 信道 6，WPA2-CCMP；主机 `wlp0s20f3` 关联 `Orange_Pi`，power save off，RSSI 约 -28～-42 dBm。
+
+| 场景 | 结果 |
+|---|---|
+| board→host TCP（5 s，`iperf3 -R`） | sender 约 20.4 Mbps / receiver 约 19.0 Mbps，0 重传 |
+| board→host UDP（100M offered，5 s） | 约 20.6 Mbps sender/receiver，丢包约 0.2% |
+| host→board TCP（5 s） | sender 约 27.3 Mbps / receiver 约 22.4 Mbps |
+| 板端 station 速率（传输中/结束时） | AP→host `MCS 7 short GI 72.2 Mbps`，host→AP `MCS 7 short GI` |
+| `tx stop`（模块运行期间多次 5 s 流量累计） | `ampdu=24259/24742`，`retries=0`，`drop=0`，`err=0` |
+| `tx report` | 典型 `frames≈4280, events≈2227, fail≈7, timeouts≈2053, unmatched≈150, no_slot=0`；丢报告不伪造失败 |
+| RX | `drop=0`，`err=1`（偶发），`crc/icv/invalid/bad_len/bad_rate=0`；无 WARN/BUG/oops |
+| 构建与风格 | `make -j4 W=1` 通过（仅既有 `MODULE_DESCRIPTION` 警告），`checkpatch.pl --no-tree -f` 0 errors / 0 warnings |
+
+说明：2.4 GHz 环境在不同时段波动明显，同一代码固定 MCS7/无采样时也测到过 UDP 17.6 Mbps、TCP 15.3 Mbps，以及较好的 24 Mbps；表中为最终清理版本的一次代表性结果。`tx timing` 临时统计已移除，不再输出；TX page/OQT 等待仍是后续吞吐优化点。

@@ -81,7 +81,7 @@ struct ieee80211_vif;
 #define RTL8189FTV_CAM_ENTRIES		16
 #define RTL8189FTV_STA_SLOTS		16
 #define RTL8189FTV_SURVEY_CHANNELS	15
-#define RTL8189FTV_TX_REPORT_SLOTS	32
+#define RTL8189FTV_TX_REPORT_SLOTS	256
 #define RTL8189FTV_TX_REPORT_TIMEOUT_MS	200
 
 extern unsigned int rtl8189ftv_debug;
@@ -104,6 +104,7 @@ struct rtl8189ftv_tx_report_slot {
 	struct sk_buff *skb;
 	u16 id;
 	unsigned long deadline;
+	bool req_status;
 };
 
 struct rtl8189ftv_dev {
@@ -166,6 +167,7 @@ struct rtl8189ftv_dev {
 	unsigned long tx_dropped;
 	unsigned long tx_errors;
 	atomic_t tx_report_seq;
+	u64 tx_sample_ns;
 	struct rtl8189ftv_tx_report_slot tx_report_slots[RTL8189FTV_TX_REPORT_SLOTS];
 	spinlock_t tx_report_lock; /* protects tx_report_slots */
 	struct delayed_work tx_report_work;
@@ -174,6 +176,7 @@ struct rtl8189ftv_dev {
 	unsigned long tx_report_failures;
 	unsigned long tx_report_timeouts;
 	unsigned long tx_report_unmatched;
+	unsigned long tx_report_no_slot;
 	u8 mac_addr[ETH_ALEN];
 	u8 efuse_map[RTL8189FTV_EFUSE_MAP_LEN];
 	u8 cck_tx_power_index[6];
